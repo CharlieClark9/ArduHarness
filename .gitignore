@@ -1,3 +1,6 @@
 /build/
 /sitl/instances/
 /fleet.json
+/.vs
+/out
+/sitl/bin
