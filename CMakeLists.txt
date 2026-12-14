@@ -35,9 +35,12 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
 target_link_libraries(imgui PUBLIC glfw)
 
-add_executable(ArduHarness WIN32 src/main.cpp)
+add_executable(ArduHarness WIN32
+    src/main.cpp
+    src/app_types.h
+)
 target_compile_features(ArduHarness PRIVATE cxx_std_17)
-target_link_libraries(ArduHarness PRIVATE imgui nlohmann_json::nlohmann_json opengl32 comdlg32)
+target_link_libraries(ArduHarness PRIVATE imgui nlohmann_json::nlohmann_json opengl32 comdlg32 ws2_32)
 target_compile_definitions(ArduHarness PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
     ARDUHARNESS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 

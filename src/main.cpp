@@ -1,3 +1,9 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3.h>
 #include <GLFW/glfw3native.h>
@@ -5,12 +11,15 @@
 #include <backends/imgui_impl_opengl3.h>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
+#include "app_types.h"
 #include <Windows.h>
 #include <commdlg.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -28,8 +37,6 @@ namespace {
 #ifndef ARDUHARNESS_SOURCE_DIR
 #define ARDUHARNESS_SOURCE_DIR "."
 #endif
-
-enum class VehicleType { Plane, Copter, Helicopter, Boat, Car };
 
 const char* type_name(VehicleType type) {
     switch (type) {
@@ -72,48 +79,16 @@ std::wstring executable_name(VehicleType type) {
     return L"ArduPlane.exe";
 }
 
-struct Vehicle {
-    std::string name = "Plane 1";
-    VehicleType type = VehicleType::Plane;
-    std::string model = "plane";
-    std::string param_file;
-    int instance = 0;
-    double latitude = 0;
-    double longitude = 0;
-    double altitude = 0;
-    double heading = 0;
-};
-
-struct PipeReader {
-    HANDLE handle = nullptr;
-    std::string pending;
-    const char* stream = "stdout";
-};
-
-struct RunningProcess {
-    HANDLE process = nullptr;
-    HANDLE thread = nullptr;
-    std::string name;
-    int instance = 0;
-    bool running = true;
-    PipeReader out;
-    PipeReader err;
-
-    ~RunningProcess() {
-        if (thread) CloseHandle(thread);
-        if (process) CloseHandle(process);
-        if (out.handle) CloseHandle(out.handle);
-        if (err.handle) CloseHandle(err.handle);
-    }
-};
-
 std::vector<Vehicle> vehicles;
+MainConfig main_config;
 std::vector<std::unique_ptr<RunningProcess>> processes;
 std::vector<std::string> log_lines;
 std::string status = "Configure a platform, choose its parameter file, then start SITL.";
 fs::path app_dir;
+HANDLE process_job = nullptr;
 bool scroll_log_to_bottom = true;
 int selected_vehicle = -1;
+bool show_main_config = false;
 
 std::wstring widen(const std::string& value) {
     if (value.empty()) return {};
@@ -241,6 +216,26 @@ std::string home_argument(const Vehicle& vehicle) {
            std::to_string(vehicle.altitude) + "," + std::to_string(vehicle.heading);
 }
 
+bool valid_ipv4(const std::string& ip) {
+    int parts = 0;
+    size_t start = 0;
+    while (start < ip.size()) {
+        const size_t end = ip.find('.', start);
+        const size_t stop = end == std::string::npos ? ip.size() : end;
+        if (stop == start || stop - start > 3) return false;
+        int value = 0;
+        for (size_t i = start; i < stop; ++i) {
+            if (ip[i] < '0' || ip[i] > '9') return false;
+            value = value * 10 + (ip[i] - '0');
+        }
+        if (value > 255) return false;
+        ++parts;
+        if (end == std::string::npos) { start = ip.size(); break; }
+        start = end + 1;
+    }
+    return parts == 4 && !ip.empty() && ip.back() != '.';
+}
+
 std::optional<std::string> validate_vehicle(const Vehicle& vehicle) {
     if (vehicle.name.empty()) return "Every platform needs a name.";
     if (vehicle.model.empty()) return "Enter a SITL model for " + vehicle.name + ".";
@@ -254,7 +249,114 @@ std::optional<std::string> validate_vehicle(const Vehicle& vehicle) {
         vehicle.heading < 0 || vehicle.heading >= 360)
         return "Check home latitude, longitude, altitude, and heading for " + vehicle.name + ".";
     if (vehicle.instance < 0) return "SITL instance numbers must be zero or greater.";
+    if (vehicle.instance > 40000) return "SITL instance is too large for the local telemetry port range.";
     return std::nullopt;
+}
+
+void put_u16(std::vector<unsigned char>& out, uint16_t value) {
+    out.push_back(static_cast<unsigned char>(value >> 8));
+    out.push_back(static_cast<unsigned char>(value));
+}
+void put_u32(std::vector<unsigned char>& out, uint32_t value) {
+    out.push_back(static_cast<unsigned char>(value >> 24)); out.push_back(static_cast<unsigned char>(value >> 16));
+    out.push_back(static_cast<unsigned char>(value >> 8)); out.push_back(static_cast<unsigned char>(value));
+}
+void put_float(std::vector<unsigned char>& out, float value) {
+    uint32_t bits = 0; std::memcpy(&bits, &value, sizeof(bits)); put_u32(out, bits);
+}
+void put_double(std::vector<unsigned char>& out, double value) {
+    uint64_t bits = 0; std::memcpy(&bits, &value, sizeof(bits));
+    for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<unsigned char>(bits >> shift));
+}
+float read_float(const unsigned char* p) {
+    uint32_t bits = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+        (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    float value; std::memcpy(&value, &bits, sizeof(value)); return value;
+}
+int32_t read_i32(const unsigned char* p) {
+    uint32_t value = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+        (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    return static_cast<int32_t>(value);
+}
+int16_t read_i16(const unsigned char* p) {
+    return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+uint16_t read_u16(const unsigned char* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+void publish_dis(const RunningProcess& process) {
+    if (!main_config.dis_enabled || process.latitude == 0 && process.longitude == 0) return;
+    constexpr double pi = 3.14159265358979323846;
+    const double lat = process.latitude * pi / 180.0, lon = process.longitude * pi / 180.0;
+    constexpr double a = 6378137.0, e2 = 6.69437999014e-3;
+    const double n = a / std::sqrt(1.0 - e2 * std::sin(lat) * std::sin(lat));
+    const double x = (n + process.altitude) * std::cos(lat) * std::cos(lon);
+    const double y = (n + process.altitude) * std::cos(lat) * std::sin(lon);
+    const double z = (n * (1.0 - e2) + process.altitude) * std::sin(lat);
+    const double vn = process.north, ve = process.east, vd = process.down;
+    const float vx = static_cast<float>(-std::sin(lat) * std::cos(lon) * vn - std::sin(lon) * ve - std::cos(lat) * std::cos(lon) * vd);
+    const float vy = static_cast<float>(-std::sin(lat) * std::sin(lon) * vn + std::cos(lon) * ve - std::cos(lat) * std::sin(lon) * vd);
+    const float vz = static_cast<float>(std::cos(lat) * vn - std::sin(lat) * vd);
+    std::vector<unsigned char> pdu;
+    pdu.reserve(144);
+    pdu.insert(pdu.end(), {7, static_cast<unsigned char>(std::clamp(main_config.exercise_id, 0, 255)), 1, 1});
+    put_u32(pdu, 0); put_u16(pdu, 144); put_u16(pdu, 0);
+    put_u16(pdu, static_cast<uint16_t>(std::clamp(main_config.dis_site, 0, 65535)));
+    put_u16(pdu, static_cast<uint16_t>(std::clamp(main_config.dis_application, 0, 65535)));
+    put_u16(pdu, static_cast<uint16_t>((process.instance % 65534) + 1));
+    pdu.push_back(1); pdu.push_back(0);
+    pdu.push_back(1); pdu.push_back(2); put_u16(pdu, 0); pdu.insert(pdu.end(), 4, 0);
+    pdu.insert(pdu.end(), 8, 0);
+    put_float(pdu, vx); put_float(pdu, vy); put_float(pdu, vz);
+    put_double(pdu, x); put_double(pdu, y); put_double(pdu, z);
+    put_float(pdu, static_cast<float>(process.yaw));
+    put_float(pdu, static_cast<float>(process.pitch));
+    put_float(pdu, static_cast<float>(process.roll));
+    put_u32(pdu, 0); pdu.push_back(0); pdu.insert(pdu.end(), 15, 0);
+    for (int i = 0; i < 6; ++i) put_float(pdu, 0);
+    pdu.push_back(1); pdu.insert(pdu.end(), 11, 0); put_u32(pdu, 0);
+    if (pdu.size() != 144) return;
+    sockaddr_in destination{}; destination.sin_family = AF_INET;
+    destination.sin_port = htons(static_cast<u_short>(main_config.dis_port));
+    if (InetPtonA(AF_INET, main_config.dis_ip.c_str(), &destination.sin_addr) == 1)
+        sendto(process.telemetry_socket, reinterpret_cast<const char*>(pdu.data()), static_cast<int>(pdu.size()), 0,
+               reinterpret_cast<sockaddr*>(&destination), sizeof(destination));
+}
+
+void handle_mavlink(RunningProcess& process, const unsigned char* data, size_t length) {
+    if (main_config.mavlink_forward) {
+        sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(static_cast<u_short>(main_config.mavlink_port));
+        if (InetPtonA(AF_INET, main_config.mavlink_ip.c_str(), &target.sin_addr) == 1)
+            sendto(process.telemetry_socket, reinterpret_cast<const char*>(data), static_cast<int>(length), 0,
+                   reinterpret_cast<sockaddr*>(&target), sizeof(target));
+    }
+    size_t i = 0;
+    while (i + 8 <= length) {
+        const unsigned char magic = data[i];
+        if (magic != 0xFE && magic != 0xFD) { ++i; continue; }
+        const size_t payload_len = data[i + 1];
+        const size_t header = magic == 0xFE ? 6 : 10;
+        const size_t packet_len = header + payload_len + 2 + (magic == 0xFD && (data[i + 2] & 1) ? 13 : 0);
+        if (i + packet_len > length) break;
+        uint32_t message_id = magic == 0xFE ? data[i + 5] :
+            (static_cast<uint32_t>(data[i + 7]) | (static_cast<uint32_t>(data[i + 8]) << 8) | (static_cast<uint32_t>(data[i + 9]) << 16));
+        const unsigned char* payload = data + i + header;
+        if (message_id == 33 && payload_len >= 28) {
+            process.latitude = read_i32(payload + 4) * 1.0e-7;
+            process.longitude = read_i32(payload + 8) * 1.0e-7;
+            process.altitude = read_i32(payload + 12) * 0.001;
+            process.north = read_i16(payload + 20) * 0.01;
+            process.east = read_i16(payload + 22) * 0.01;
+            process.down = read_i16(payload + 24) * 0.01;
+            publish_dis(process);
+        } else if (message_id == 30 && payload_len >= 16) {
+            process.roll = read_float(payload + 4);
+            process.pitch = read_float(payload + 8);
+            process.yaw = read_float(payload + 12);
+        }
+        i += packet_len;
+    }
 }
 
 bool start_vehicle(const Vehicle& vehicle) {
@@ -277,6 +379,25 @@ bool start_vehicle(const Vehicle& vehicle) {
     fs::create_directories(work_dir, ec);
     if (ec) {
         status = "Could not create SITL working folder: " + narrow(work_dir.wstring());
+        append_log("ERROR: " + status);
+        return false;
+    }
+
+    const fs::path generated_defaults = work_dir / L"launcher_defaults.parm";
+    try {
+        std::ofstream output(generated_defaults, std::ios::binary | std::ios::trunc);
+        if (!output) throw std::runtime_error("could not create the generated defaults file");
+        if (!vehicle.param_file.empty()) {
+            std::ifstream input(fs::u8path(vehicle.param_file), std::ios::binary);
+            if (!input) throw std::runtime_error("could not read the selected parameter file");
+            output << input.rdbuf() << "\n";
+        }
+        output << "SIM_WIND_SPD," << main_config.wind_speed << "\n"
+               << "SIM_WIND_DIR," << main_config.wind_direction << "\n"
+               << "SIM_WIND_TURB," << main_config.wind_gust << "\n";
+        if (!output) throw std::runtime_error("could not write wind settings");
+    } catch (const std::exception& error) {
+        status = std::string("Could not prepare SITL wind settings: ") + error.what();
         append_log("ERROR: " + status);
         return false;
     }
@@ -310,13 +431,13 @@ bool start_vehicle(const Vehicle& vehicle) {
     const fs::path exe = executable_path(vehicle.type);
     std::wstring command = quote_arg(exe.wstring()) +
         L" --model " + quote_arg(widen(vehicle.model));
-    if (!vehicle.param_file.empty()) {
-        fs::path defaults = fs::u8path(vehicle.param_file);
-        if (defaults.is_relative()) defaults = app_dir / defaults;
-        command += L" --defaults " + quote_arg(defaults.wstring());
-    }
+    command += L" --defaults " + quote_arg(generated_defaults.wstring());
     command += L" --home " + quote_arg(widen(home_argument(vehicle))) +
         L" --instance " + std::to_wstring(vehicle.instance);
+    if (vehicle.udp_output) {
+        const std::string serial = "udpclient:" + vehicle.udp_ip + ":" + std::to_string(vehicle.udp_port);
+        command += L" --serial0 " + quote_arg(widen(serial));
+    }
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
     mutable_command.push_back(L'\0');
 
@@ -341,6 +462,11 @@ bool start_vehicle(const Vehicle& vehicle) {
         return false;
     }
 
+    if (process_job && !AssignProcessToJobObject(process_job, info.hProcess)) {
+        append_log("[" + vehicle.name + "] warning: process could not be attached to the shutdown job (Windows error " +
+                   std::to_string(GetLastError()) + ")");
+    }
+
     auto process = std::make_unique<RunningProcess>();
     process->process = info.hProcess;
     process->thread = info.hThread;
@@ -357,8 +483,19 @@ bool start_vehicle(const Vehicle& vehicle) {
 
 void stop_process(RunningProcess& process) {
     if (!process.running) return;
-    TerminateProcess(process.process, 1);
-    WaitForSingleObject(process.process, 1000);
+    if (WaitForSingleObject(process.process, 0) != WAIT_OBJECT_0) {
+        TerminateProcess(process.process, 1);
+        DWORD wait_result = WaitForSingleObject(process.process, 3000);
+        if (wait_result != WAIT_OBJECT_0 && process_job) {
+            TerminateJobObject(process_job, 1);
+            wait_result = WaitForSingleObject(process.process, 3000);
+        }
+        if (wait_result != WAIT_OBJECT_0) {
+            status = "Windows did not confirm shutdown of " + process.name + ".";
+            append_log("ERROR: " + status);
+            return;
+        }
+    }
     process.running = false;
     read_pipe(process, process.out, true);
     read_pipe(process, process.err, true);
@@ -401,12 +538,21 @@ void refresh_processes() {
 bool save_config(const fs::path& path, const std::vector<Vehicle>& items) {
     json root;
     root["version"] = 1;
+    root["main_settings"] = {
+        {"mavlink_forward", main_config.mavlink_forward}, {"mavlink_ip", main_config.mavlink_ip},
+        {"mavlink_port", main_config.mavlink_port}, {"dis_enabled", main_config.dis_enabled},
+        {"dis_ip", main_config.dis_ip}, {"dis_port", main_config.dis_port},
+        {"dis_site", main_config.dis_site}, {"dis_application", main_config.dis_application},
+        {"exercise_id", main_config.exercise_id}, {"wind_speed", main_config.wind_speed},
+        {"wind_direction", main_config.wind_direction}, {"wind_gust", main_config.wind_gust}
+    };
     root["vehicles"] = json::array();
     for (const auto& v : items) {
         root["vehicles"].push_back({{"name", v.name}, {"type", type_name(v.type)},
             {"model", v.model}, {"param_file", v.param_file}, {"instance", v.instance},
             {"latitude", v.latitude}, {"longitude", v.longitude},
-            {"altitude", v.altitude}, {"heading", v.heading}});
+            {"altitude", v.altitude}, {"heading", v.heading}, {"udp_output", v.udp_output},
+            {"udp_ip", v.udp_ip}, {"udp_port", v.udp_port}});
     }
     try {
         std::ofstream output(path, std::ios::binary);
@@ -427,6 +573,21 @@ bool load_config(const fs::path& path) {
         std::ifstream input(path, std::ios::binary);
         if (!input) throw std::runtime_error("could not open file");
         const json root = json::parse(input);
+        if (root.contains("main_settings")) {
+            const auto& settings = root.at("main_settings");
+            main_config.mavlink_forward = settings.value("mavlink_forward", true);
+            main_config.mavlink_ip = settings.value("mavlink_ip", std::string("127.0.0.1"));
+            main_config.mavlink_port = settings.value("mavlink_port", 14550);
+            main_config.dis_enabled = settings.value("dis_enabled", false);
+            main_config.dis_ip = settings.value("dis_ip", std::string("127.0.0.1"));
+            main_config.dis_port = settings.value("dis_port", 3000);
+            main_config.dis_site = settings.value("dis_site", 1);
+            main_config.dis_application = settings.value("dis_application", 1);
+            main_config.exercise_id = settings.value("exercise_id", 1);
+            main_config.wind_speed = settings.value("wind_speed", 0.0);
+            main_config.wind_direction = settings.value("wind_direction", 0.0);
+            main_config.wind_gust = settings.value("wind_gust", 0.0);
+        }
         std::vector<Vehicle> loaded;
         for (const auto& item : root.at("vehicles")) {
             Vehicle v;
@@ -439,6 +600,9 @@ bool load_config(const fs::path& path) {
             v.longitude = item.value("longitude", 0.0);
             v.altitude = item.value("altitude", 0.0);
             v.heading = item.value("heading", 0.0);
+            v.udp_output = item.value("udp_output", true);
+            v.udp_ip = item.value("udp_ip", std::string("127.0.0.1"));
+            v.udp_port = item.value("udp_port", 14550);
             loaded.push_back(std::move(v));
         }
         if (loaded.size() > 64) throw std::runtime_error("a fleet can have at most 64 platforms");
@@ -531,6 +695,18 @@ void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
     ImGui::InputDouble("Heading (degrees)", &v.heading, 1, 10, "%.2f");
 
     ImGui::Spacing();
+    ImGui::Text("NETWORK OUTPUT");
+    ImGui::Checkbox("Send MAVLink over UDP", &v.udp_output);
+    if (v.udp_output) {
+        char udp_ip[64]{};
+        strncpy_s(udp_ip, v.udp_ip.c_str(), _TRUNCATE);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputText("Destination IPv4", udp_ip, sizeof(udp_ip))) v.udp_ip = udp_ip;
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputInt("Destination UDP port", &v.udp_port);
+    }
+
+    ImGui::Spacing();
     ImGui::Text("PARAMETERS");
     ImGui::TextWrapped("%s", v.param_file.empty() ? "No file selected — SITL built-in defaults will be used." : v.param_file.c_str());
     if (ImGui::Button("Choose parameter file", ImVec2(-1, 34))) {
@@ -552,6 +728,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app_dir = fs::path(std::wstring(module_path, module_path + length)).parent_path();
     std::error_code ec;
     fs::create_directories(app_dir / L"sitl" / L"bin", ec);
+    process_job = CreateJobObjectW(nullptr, nullptr);
+    if (process_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(process_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            CloseHandle(process_job);
+            process_job = nullptr;
+        }
+    }
 
     if (!glfwInit()) return 1;
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
@@ -681,12 +866,26 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 62.0f);
         if (ImGui::SmallButton("Clear")) log_lines.clear();
         ImGui::Separator();
-        ImGui::BeginChild("LogScroll", ImVec2(0, -62), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
+        const float output_height = ImGui::GetContentRegionAvail().y;
+        ImGui::BeginChild("LogScroll", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 3));
         for (const auto& line : log_lines) ImGui::TextUnformatted(line.c_str());
         ImGui::PopStyleVar();
         if (scroll_log_to_bottom) ImGui::SetScrollHereY(1.0f);
         scroll_log_to_bottom = false;
+        ImGui::EndChild();
+        ImGui::BeginChild("EnvironmentSettings", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        ImGui::Text("Wind settings");
+        ImGui::TextDisabled("Applied to SITL at launch");
+        ImGui::SetNextItemWidth(150);
+        ImGui::InputDouble("Wind speed (m/s)", &main_config.wind_speed, 0.5, 2.0, "%.2f");
+        main_config.wind_speed = std::max(0.0, main_config.wind_speed);
+        ImGui::SetNextItemWidth(150);
+        ImGui::InputDouble("Wind direction (degrees from)", &main_config.wind_direction, 1.0, 10.0, "%.1f");
+        main_config.wind_direction = std::fmod(std::fmod(main_config.wind_direction, 360.0) + 360.0, 360.0);
+        ImGui::SetNextItemWidth(150);
+        ImGui::InputDouble("Wind gust / turbulence (m/s)", &main_config.wind_gust, 0.1, 1.0, "%.2f");
+        main_config.wind_gust = std::max(0.0, main_config.wind_gust);
         ImGui::EndChild();
         ImGui::EndChild();
         ImGui::End();
@@ -702,6 +901,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     stop_all();
+    if (process_job) {
+        CloseHandle(process_job);
+        process_job = nullptr;
+    }
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
