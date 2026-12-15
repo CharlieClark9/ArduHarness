@@ -34,7 +34,7 @@ bool save(const std::filesystem::path& path, const MainConfig& settings,
           const std::vector<Vehicle>& vehicles, std::string& error) {
     try {
         json root;
-        root["version"] = 1;
+        root["version"] = 2;
         root["main_settings"] = {
             {"mavlink_forward", settings.mavlink_forward}, {"mavlink_ip", settings.mavlink_ip},
             {"mavlink_port", settings.mavlink_port}, {"dis_enabled", settings.dis_enabled},
@@ -47,6 +47,7 @@ bool save(const std::filesystem::path& path, const MainConfig& settings,
         for (const auto& vehicle : vehicles) {
             root["vehicles"].push_back({{"name", vehicle.name}, {"type", vehicle_type_name(vehicle.type)},
                 {"model", vehicle.model}, {"param_file", vehicle.param_file}, {"instance", vehicle.instance},
+                {"sysid", vehicle.sysid},
                 {"latitude", vehicle.latitude}, {"longitude", vehicle.longitude},
                 {"altitude", vehicle.altitude}, {"heading", vehicle.heading}});
         }
@@ -68,6 +69,7 @@ bool load(const std::filesystem::path& path, MainConfig& settings,
         std::ifstream input(path, std::ios::binary);
         if (!input) throw std::runtime_error("could not open file");
         const json root = json::parse(input);
+        const int version = root.value("version", 1);
         MainConfig loaded_settings = settings;
         if (root.contains("main_settings")) loaded_settings = read_settings(root.at("main_settings"));
 
@@ -79,6 +81,8 @@ bool load(const std::filesystem::path& path, MainConfig& settings,
             vehicle.model = item.value("model", default_model(vehicle.type));
             vehicle.param_file = item.value("param_file", std::string{});
             vehicle.instance = item.value("instance", static_cast<int>(loaded.size()));
+            vehicle.sysid = item.value("sysid", version < 2 ? vehicle.instance + 1 :
+                static_cast<int>(loaded.size()) + 1);
             vehicle.latitude = item.value("latitude", 0.0);
             vehicle.longitude = item.value("longitude", 0.0);
             vehicle.altitude = item.value("altitude", 0.0);
@@ -87,10 +91,16 @@ bool load(const std::filesystem::path& path, MainConfig& settings,
         }
         if (loaded.size() > 64) throw std::runtime_error("a fleet can have at most 64 platforms");
         for (std::size_t i = 0; i < loaded.size(); ++i) {
-            if (loaded[i].instance < 0) throw std::runtime_error("instance numbers must be nonnegative");
-            for (std::size_t j = i + 1; j < loaded.size(); ++j)
+            if (loaded[i].instance < 0 || loaded[i].instance > 40000)
+                throw std::runtime_error("SITL instance numbers must be between 0 and 40000");
+            if (loaded[i].sysid < 1 || loaded[i].sysid > 255)
+                throw std::runtime_error("MAVLink sysIDs must be between 1 and 255");
+            for (std::size_t j = i + 1; j < loaded.size(); ++j) {
                 if (loaded[i].instance == loaded[j].instance)
-                    throw std::runtime_error("every platform must have a unique instance number");
+                    throw std::runtime_error("every platform must have a unique SITL instance number");
+                if (loaded[i].sysid == loaded[j].sysid)
+                    throw std::runtime_error("every platform must have a unique MAVLink sysID");
+            }
         }
         settings = std::move(loaded_settings);
         vehicles = std::move(loaded);

@@ -13,6 +13,7 @@ struct Vehicle {
     std::string model = "plane";
     std::string param_file;
     int instance = 0;
+    int sysid = 1;
     double latitude = 0;
     double longitude = 0;
     double altitude = 0;
@@ -45,6 +46,7 @@ struct RunningProcess {
     HANDLE thread = nullptr;
     std::string name;
     int instance = 0;
+    int sysid = 1;
     VehicleType vehicle_type = VehicleType::Plane;
     bool running = true;
     PipeReader out;

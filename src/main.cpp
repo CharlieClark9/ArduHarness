@@ -203,8 +203,10 @@ std::optional<std::string> validate_vehicle(const Vehicle& vehicle) {
         !std::isfinite(vehicle.altitude) || !std::isfinite(vehicle.heading) ||
         vehicle.heading < 0 || vehicle.heading >= 360)
         return "Check home latitude, longitude, altitude, and heading for " + vehicle.name + ".";
-    if (vehicle.instance < 0) return "SITL instance numbers must be zero or greater.";
-    if (vehicle.instance > 40000) return "SITL instance is too large for the local telemetry port range.";
+    if (vehicle.instance < 0 || vehicle.instance > 40000)
+        return "SITL instance number must be between 0 and 40000.";
+    if (vehicle.sysid < 1 || vehicle.sysid > 255)
+        return "MAVLink sysID must be between 1 and 255.";
     if (main_config.mavlink_forward &&
         (!valid_ipv4(main_config.mavlink_ip) || main_config.mavlink_port < 1 || main_config.mavlink_port > 65535))
         return "Enter a valid MAVLink destination IPv4 address and port in Network settings.";
@@ -223,6 +225,11 @@ bool start_vehicle(const Vehicle& vehicle) {
     for (const auto& process : processes) {
         if (process->running && process->instance == vehicle.instance) {
             status = "SITL instance " + std::to_string(vehicle.instance) + " is already running.";
+            append_log("ERROR: " + status);
+            return false;
+        }
+        if (process->running && process->sysid == vehicle.sysid) {
+            status = "MAVLink sysID " + std::to_string(vehicle.sysid) + " is already in use by a running platform.";
             append_log("ERROR: " + status);
             return false;
         }
@@ -317,6 +324,7 @@ bool start_vehicle(const Vehicle& vehicle) {
     command += L" --defaults " + quote_arg(generated_defaults.wstring());
     command += L" --home " + quote_arg(widen(home_argument(vehicle))) +
         L" --instance " + std::to_wstring(vehicle.instance);
+    command += L" --sysid " + std::to_wstring(vehicle.sysid);
     const std::string serial = "udpclient:127.0.0.1:" + std::to_string(local_port);
     command += L" --serial0 " + quote_arg(widen(serial));
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
@@ -354,14 +362,15 @@ bool start_vehicle(const Vehicle& vehicle) {
     process->thread = info.hThread;
     process->name = vehicle.name;
     process->instance = vehicle.instance;
+    process->sysid = vehicle.sysid;
     process->vehicle_type = vehicle.type;
     process->telemetry_socket = telemetry;
     process->telemetry_port = local_port;
     process->out = {out_read, {}, "stdout"};
     process->err = {err_read, {}, "stderr"};
     append_log("[" + vehicle.name + "] started " + narrow(exe.filename().wstring()) +
-               " (SITL instance " + std::to_string(vehicle.instance) + ")");
-    status = "Started " + vehicle.name + " (instance " + std::to_string(vehicle.instance) + ").";
+               " (MAVLink sysID " + std::to_string(vehicle.sysid) + ")");
+    status = "Started " + vehicle.name + " (MAVLink sysID " + std::to_string(vehicle.sysid) + ").";
     processes.push_back(std::move(process));
     return true;
 }
@@ -451,8 +460,18 @@ void refresh_processes() {
 
 int next_instance() {
     int value = 0;
-    for (const auto& v : vehicles) value = std::max(value, v.instance + 1);
+    for (const auto& vehicle : vehicles) value = std::max(value, vehicle.instance + 1);
     return value;
+}
+
+int next_sysid() {
+    for (int candidate = 1; candidate <= 255; ++candidate) {
+        const bool in_use = std::any_of(vehicles.begin(), vehicles.end(), [candidate](const Vehicle& vehicle) {
+            return vehicle.sysid == candidate;
+        });
+        if (!in_use) return candidate;
+    }
+    return 255;
 }
 
 bool start_all() {
@@ -465,6 +484,11 @@ bool start_all() {
         for (size_t j = i + 1; j < vehicles.size(); ++j) {
             if (vehicles[i].instance == vehicles[j].instance) {
                 status = "Every platform needs a unique SITL instance number.";
+                append_log("ERROR: " + status);
+                return false;
+            }
+            if (vehicles[i].sysid == vehicles[j].sysid) {
+                status = "Every platform needs a unique MAVLink sysID.";
                 append_log("ERROR: " + status);
                 return false;
             }
@@ -482,55 +506,97 @@ bool is_running_instance(int instance) {
 
 void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
     ImGui::PushID(static_cast<int>(index));
+    ImGui::BeginChild("PlatformEditorFields", ImVec2(0, -46), ImGuiChildFlags_None);
     if (ImGui::Button("<  All platforms")) go_back = true;
     ImGui::Spacing();
-    ImGui::Text("EDIT PLATFORM");
+
+    const bool running = is_running_instance(v.instance);
+    const float button_spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float button_width = (ImGui::GetContentRegionAvail().x - button_spacing * 2.0f) / 3.0f;
+    ImGui::BeginDisabled(running);
+    if (ImGui::Button("Start", ImVec2(button_width, 34))) start_vehicle(v);
+    ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled("/  %s", v.name.empty() ? "Unnamed platform" : v.name.c_str());
-    ImGui::Separator();
+    ImGui::BeginDisabled(!running);
+    if (ImGui::Button("Stop", ImVec2(button_width, 34))) stop_instance(v.instance);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Load params", ImVec2(button_width, 34))) {
+        constexpr wchar_t filter[] = L"Parameter files (*.parm;*.param;*.txt)\0*.parm;*.param;*.txt\0All files (*.*)\0*.*\0\0";
+        if (auto file = choose_file(false, filter, L"parm")) v.param_file = narrow(file->wstring());
+    }
+    ImGui::Spacing();
+
     char name[128]{};
     strncpy_s(name, v.name.c_str(), _TRUNCATE);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::InputText("Platform name", name, sizeof(name))) v.name = name;
 
-    const char* types[] = {"Plane", "Copter", "Helicopter", "Boat", "Car / Rover"};
+    const char* types[] = {
+        "Plane.exe", "Copter.exe", "Helicopter.exe", "Boat.exe", "Rover.exe"
+    };
+
     int selected_type = static_cast<int>(v.type);
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::Combo("Vehicle type", &selected_type, types, IM_ARRAYSIZE(types))) {
-        v.type = static_cast<VehicleType>(selected_type);
-        v.model = default_model(v.type);
-    }
     char model[128]{};
     strncpy_s(model, v.model.c_str(), _TRUNCATE);
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputText("SITL model", model, sizeof(model))) v.model = model;
-    ImGui::TextDisabled("Executable: %s", narrow(vehicle_executable_name(v.type)).c_str());
+
+    ImGui::SetNextItemWidth(180.0f);
+    if (ImGui::Combo(" ", &selected_type, types, IM_ARRAYSIZE(types))) {
+        v.type = static_cast<VehicleType>(selected_type);
+        v.model = default_model(v.type);
+        strncpy_s(model, v.model.c_str(), _TRUNCATE);
+    }
+
+    ImGui::SameLine();
 
     ImGui::SetNextItemWidth(-1);
-    ImGui::InputInt("SITL instance / port offset", &v.instance);
-    v.instance = std::max(v.instance, 0);
+    if (ImGui::InputText("SITL model", model, sizeof(model))) {
+        v.model = model;
+    }
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("MAV_SYSID:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(150);
+    ImGui::InputInt("##MAV_SYSID", &v.sysid);
+    v.sysid = std::clamp(v.sysid, 1, 255);
     ImGui::Spacing();
     ImGui::Text("HOME LOCATION");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputDouble("Latitude", &v.latitude, 0.0001, 0.01, "%.7f");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputDouble("Longitude", &v.longitude, 0.0001, 0.01, "%.7f");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputDouble("Altitude (m)", &v.altitude, 1, 10, "%.2f");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputDouble("Heading (degrees)", &v.heading, 1, 10, "%.2f");
+    const float home_label_width = ImGui::CalcTextSize("Lng:").x;
+    const float home_spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float home_input_width = std::max(48.0f,(ImGui::GetContentRegionAvail().x - home_label_width * 4.0f - home_spacing * 7.0f) / 4.0f);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Lat:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(home_input_width);
+    ImGui::InputDouble("##HomeLatitude", &v.latitude, 0.0, 0.0, "%.6f");
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Lng:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(home_input_width);
+    ImGui::InputDouble("##HomeLongitude", &v.longitude, 0.0, 0.0, "%.6f");
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Alt:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(home_input_width);
+    ImGui::InputDouble("##HomeAltitude", &v.altitude, 0.0, 0.0, "%.1f");
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Yaw:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(home_input_width);
+    ImGui::InputDouble("##HomeYaw", &v.heading, 0.0, 0.0, "%.1f");
 
     ImGui::Spacing();
     ImGui::Text("PARAMETERS");
     ImGui::TextWrapped("%s", v.param_file.empty() ? "No file selected — SITL built-in defaults will be used." : v.param_file.c_str());
-    if (ImGui::Button("Choose parameter file", ImVec2(-1, 34))) {
-        constexpr wchar_t filter[] = L"Parameter files (*.parm;*.param;*.txt)\0*.parm;*.param;*.txt\0All files (*.*)\0*.*\0\0";
-        if (auto file = choose_file(false, filter, L"parm")) v.param_file = narrow(file->wstring());
-    }
     if (!v.param_file.empty() && ImGui::Button("Use SITL defaults", ImVec2(-1, 30))) v.param_file.clear();
-    ImGui::Spacing();
-    if (ImGui::Button("Start this platform", ImVec2(-1, 38))) start_vehicle(v);
-    if (ImGui::Button("Remove platform", ImVec2(-1, 30))) remove = true;
+    ImGui::EndChild();
+
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 132.0f);
+    if (ImGui::Button("Delete platform", ImVec2(132, 34))) remove = true;
     ImGui::PopID();
 }
 
@@ -601,6 +667,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             Vehicle vehicle;
             vehicle.name = "Platform " + std::to_string(vehicles.size() + 1);
             vehicle.instance = next_instance();
+            vehicle.sysid = next_sysid();
             vehicles.push_back(std::move(vehicle));
             selected_vehicle = -1;
         }
@@ -673,7 +740,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 const char* card_name = vehicles[i].name.empty() ? "Unnamed platform" : vehicles[i].name.c_str();
                 if (ImGui::Button(card_name, ImVec2(-1, 32))) selected_vehicle = static_cast<int>(i);
                 ImGui::TextDisabled("%s  /  %s", vehicle_type_name(vehicles[i].type), vehicles[i].model.c_str());
-                ImGui::Text("Instance %d", vehicles[i].instance);
+                ImGui::Text("MAV_SYSID %d", vehicles[i].sysid);
                 if (is_running_instance(vehicles[i].instance)) {
                     ImGui::SameLine();
                     ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
@@ -693,11 +760,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         ImGui::EndChild();
 
         ImGui::SameLine();
-        ImGui::BeginChild("OutputWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("OutputWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders,
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         const float output_height = ImGui::GetContentRegionAvail().y;
-        ImGui::BeginChild("EnvironmentSettings", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders);
         ImGui::Text("Settings");
-        ImGui::Separator();
+        ImGui::BeginChild("EnvironmentSettings", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders);
         ImGui::TextDisabled("Wind Conditions");
         ImGui::SetNextItemWidth(150);
         ImGui::InputDouble("Wind speed (m/s)", &main_config.wind_speed, 0.5, 2.0, "%.2f");
@@ -738,12 +805,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         ImGui::EndChild();
         ImGui::Spacing();
-        ImGui::BeginChild("LogScroll", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         ImGui::Text("Logs");
         ImGui::SameLine();
         ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 62.0f);
         if (ImGui::SmallButton("Clear")) log_lines.clear();
-        ImGui::Separator();
+        ImGui::BeginChild("LogScroll", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 3));
         for (const auto& line : log_lines) ImGui::TextUnformatted(line.c_str());
         ImGui::PopStyleVar();
