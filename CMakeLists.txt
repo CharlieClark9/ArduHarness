@@ -38,6 +38,12 @@ target_link_libraries(imgui PUBLIC glfw)
 add_executable(ArduHarness WIN32
     src/main.cpp
     src/app_types.h
+    src/config_store.cpp
+    src/config_store.h
+    src/dis_bridge.cpp
+    src/dis_bridge.h
+    src/vehicle_types.cpp
+    src/vehicle_types.h
 )
 target_compile_features(ArduHarness PRIVATE cxx_std_17)
 target_link_libraries(ArduHarness PRIVATE imgui nlohmann_json::nlohmann_json opengl32 comdlg32 ws2_32)

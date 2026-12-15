@@ -17,9 +17,6 @@ struct Vehicle {
     double longitude = 0;
     double altitude = 0;
     double heading = 0;
-    bool udp_output = true;
-    std::string udp_ip = "127.0.0.1";
-    int udp_port = 14550;
 };
 
 struct MainConfig {
@@ -48,14 +45,18 @@ struct RunningProcess {
     HANDLE thread = nullptr;
     std::string name;
     int instance = 0;
+    VehicleType vehicle_type = VehicleType::Plane;
     bool running = true;
     PipeReader out;
     PipeReader err;
     SOCKET telemetry_socket = INVALID_SOCKET;
     unsigned short telemetry_port = 0;
+    sockaddr_in sitl_endpoint{};
+    bool has_sitl_endpoint = false;
     double latitude = 0, longitude = 0, altitude = 0;
     double north = 0, east = 0, down = 0;
     double roll = 0, pitch = 0, yaw = 0;
+    bool has_position = false;
 
     ~RunningProcess() {
         if (thread) CloseHandle(thread);

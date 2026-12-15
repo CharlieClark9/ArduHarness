@@ -1,17 +1,16 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include <MSWSock.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3.h>
 #include <GLFW/glfw3native.h>
 #include <backends/imgui_impl_glfw.h>
 #include <backends/imgui_impl_opengl3.h>
 #include <imgui.h>
-#include <nlohmann/json.hpp>
 #include "app_types.h"
+#include "config_store.h"
+#include "dis_bridge.h"
+#include "vehicle_types.h"
 #include <Windows.h>
 #include <commdlg.h>
 
@@ -30,54 +29,11 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using json = nlohmann::json;
-
 namespace {
 
 #ifndef ARDUHARNESS_SOURCE_DIR
 #define ARDUHARNESS_SOURCE_DIR "."
 #endif
-
-const char* type_name(VehicleType type) {
-    switch (type) {
-    case VehicleType::Plane: return "Plane";
-    case VehicleType::Copter: return "Copter";
-    case VehicleType::Helicopter: return "Helicopter";
-    case VehicleType::Boat: return "Boat";
-    case VehicleType::Car: return "Car / Rover";
-    }
-    return "Plane";
-}
-
-VehicleType parse_type(const std::string& value) {
-    if (value == "Copter") return VehicleType::Copter;
-    if (value == "Helicopter") return VehicleType::Helicopter;
-    if (value == "Boat") return VehicleType::Boat;
-    if (value == "Car / Rover") return VehicleType::Car;
-    return VehicleType::Plane;
-}
-
-std::string model_default(VehicleType type) {
-    switch (type) {
-    case VehicleType::Plane: return "plane";
-    case VehicleType::Copter: return "quad";
-    case VehicleType::Helicopter: return "heli";
-    case VehicleType::Boat: return "sailboat";
-    case VehicleType::Car: return "rover";
-    }
-    return "plane";
-}
-
-std::wstring executable_name(VehicleType type) {
-    switch (type) {
-    case VehicleType::Plane: return L"ArduPlane.exe";
-    case VehicleType::Copter: return L"ArduCopter.exe";
-    case VehicleType::Helicopter: return L"ArduHeli.exe";
-    case VehicleType::Boat:
-    case VehicleType::Car: return L"ArduRover.exe";
-    }
-    return L"ArduPlane.exe";
-}
 
 std::vector<Vehicle> vehicles;
 MainConfig main_config;
@@ -88,7 +44,6 @@ fs::path app_dir;
 HANDLE process_job = nullptr;
 bool scroll_log_to_bottom = true;
 int selected_vehicle = -1;
-bool show_main_config = false;
 
 std::wstring widen(const std::string& value) {
     if (value.empty()) return {};
@@ -165,7 +120,7 @@ fs::path sitl_bin_dir() {
 }
 
 fs::path executable_path(VehicleType type) {
-    const fs::path name = executable_name(type);
+    const fs::path name = vehicle_executable_name(type);
     const fs::path project_path = fs::path(ARDUHARNESS_SOURCE_DIR) / L"sitl" / L"bin" / name;
     if (fs::is_regular_file(project_path)) return project_path;
     return app_dir / L"sitl" / L"bin" / name;
@@ -250,113 +205,13 @@ std::optional<std::string> validate_vehicle(const Vehicle& vehicle) {
         return "Check home latitude, longitude, altitude, and heading for " + vehicle.name + ".";
     if (vehicle.instance < 0) return "SITL instance numbers must be zero or greater.";
     if (vehicle.instance > 40000) return "SITL instance is too large for the local telemetry port range.";
+    if (main_config.mavlink_forward &&
+        (!valid_ipv4(main_config.mavlink_ip) || main_config.mavlink_port < 1 || main_config.mavlink_port > 65535))
+        return "Enter a valid MAVLink destination IPv4 address and port in Network settings.";
+    if (main_config.dis_enabled &&
+        (!valid_ipv4(main_config.dis_ip) || main_config.dis_port < 1 || main_config.dis_port > 65535))
+        return "Enter a valid DIS destination IPv4 address and port in Network settings.";
     return std::nullopt;
-}
-
-void put_u16(std::vector<unsigned char>& out, uint16_t value) {
-    out.push_back(static_cast<unsigned char>(value >> 8));
-    out.push_back(static_cast<unsigned char>(value));
-}
-void put_u32(std::vector<unsigned char>& out, uint32_t value) {
-    out.push_back(static_cast<unsigned char>(value >> 24)); out.push_back(static_cast<unsigned char>(value >> 16));
-    out.push_back(static_cast<unsigned char>(value >> 8)); out.push_back(static_cast<unsigned char>(value));
-}
-void put_float(std::vector<unsigned char>& out, float value) {
-    uint32_t bits = 0; std::memcpy(&bits, &value, sizeof(bits)); put_u32(out, bits);
-}
-void put_double(std::vector<unsigned char>& out, double value) {
-    uint64_t bits = 0; std::memcpy(&bits, &value, sizeof(bits));
-    for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<unsigned char>(bits >> shift));
-}
-float read_float(const unsigned char* p) {
-    uint32_t bits = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-        (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-    float value; std::memcpy(&value, &bits, sizeof(value)); return value;
-}
-int32_t read_i32(const unsigned char* p) {
-    uint32_t value = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-        (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-    return static_cast<int32_t>(value);
-}
-int16_t read_i16(const unsigned char* p) {
-    return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
-}
-uint16_t read_u16(const unsigned char* p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-void publish_dis(const RunningProcess& process) {
-    if (!main_config.dis_enabled || process.latitude == 0 && process.longitude == 0) return;
-    constexpr double pi = 3.14159265358979323846;
-    const double lat = process.latitude * pi / 180.0, lon = process.longitude * pi / 180.0;
-    constexpr double a = 6378137.0, e2 = 6.69437999014e-3;
-    const double n = a / std::sqrt(1.0 - e2 * std::sin(lat) * std::sin(lat));
-    const double x = (n + process.altitude) * std::cos(lat) * std::cos(lon);
-    const double y = (n + process.altitude) * std::cos(lat) * std::sin(lon);
-    const double z = (n * (1.0 - e2) + process.altitude) * std::sin(lat);
-    const double vn = process.north, ve = process.east, vd = process.down;
-    const float vx = static_cast<float>(-std::sin(lat) * std::cos(lon) * vn - std::sin(lon) * ve - std::cos(lat) * std::cos(lon) * vd);
-    const float vy = static_cast<float>(-std::sin(lat) * std::sin(lon) * vn + std::cos(lon) * ve - std::cos(lat) * std::sin(lon) * vd);
-    const float vz = static_cast<float>(std::cos(lat) * vn - std::sin(lat) * vd);
-    std::vector<unsigned char> pdu;
-    pdu.reserve(144);
-    pdu.insert(pdu.end(), {7, static_cast<unsigned char>(std::clamp(main_config.exercise_id, 0, 255)), 1, 1});
-    put_u32(pdu, 0); put_u16(pdu, 144); put_u16(pdu, 0);
-    put_u16(pdu, static_cast<uint16_t>(std::clamp(main_config.dis_site, 0, 65535)));
-    put_u16(pdu, static_cast<uint16_t>(std::clamp(main_config.dis_application, 0, 65535)));
-    put_u16(pdu, static_cast<uint16_t>((process.instance % 65534) + 1));
-    pdu.push_back(1); pdu.push_back(0);
-    pdu.push_back(1); pdu.push_back(2); put_u16(pdu, 0); pdu.insert(pdu.end(), 4, 0);
-    pdu.insert(pdu.end(), 8, 0);
-    put_float(pdu, vx); put_float(pdu, vy); put_float(pdu, vz);
-    put_double(pdu, x); put_double(pdu, y); put_double(pdu, z);
-    put_float(pdu, static_cast<float>(process.yaw));
-    put_float(pdu, static_cast<float>(process.pitch));
-    put_float(pdu, static_cast<float>(process.roll));
-    put_u32(pdu, 0); pdu.push_back(0); pdu.insert(pdu.end(), 15, 0);
-    for (int i = 0; i < 6; ++i) put_float(pdu, 0);
-    pdu.push_back(1); pdu.insert(pdu.end(), 11, 0); put_u32(pdu, 0);
-    if (pdu.size() != 144) return;
-    sockaddr_in destination{}; destination.sin_family = AF_INET;
-    destination.sin_port = htons(static_cast<u_short>(main_config.dis_port));
-    if (InetPtonA(AF_INET, main_config.dis_ip.c_str(), &destination.sin_addr) == 1)
-        sendto(process.telemetry_socket, reinterpret_cast<const char*>(pdu.data()), static_cast<int>(pdu.size()), 0,
-               reinterpret_cast<sockaddr*>(&destination), sizeof(destination));
-}
-
-void handle_mavlink(RunningProcess& process, const unsigned char* data, size_t length) {
-    if (main_config.mavlink_forward) {
-        sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(static_cast<u_short>(main_config.mavlink_port));
-        if (InetPtonA(AF_INET, main_config.mavlink_ip.c_str(), &target.sin_addr) == 1)
-            sendto(process.telemetry_socket, reinterpret_cast<const char*>(data), static_cast<int>(length), 0,
-                   reinterpret_cast<sockaddr*>(&target), sizeof(target));
-    }
-    size_t i = 0;
-    while (i + 8 <= length) {
-        const unsigned char magic = data[i];
-        if (magic != 0xFE && magic != 0xFD) { ++i; continue; }
-        const size_t payload_len = data[i + 1];
-        const size_t header = magic == 0xFE ? 6 : 10;
-        const size_t packet_len = header + payload_len + 2 + (magic == 0xFD && (data[i + 2] & 1) ? 13 : 0);
-        if (i + packet_len > length) break;
-        uint32_t message_id = magic == 0xFE ? data[i + 5] :
-            (static_cast<uint32_t>(data[i + 7]) | (static_cast<uint32_t>(data[i + 8]) << 8) | (static_cast<uint32_t>(data[i + 9]) << 16));
-        const unsigned char* payload = data + i + header;
-        if (message_id == 33 && payload_len >= 28) {
-            process.latitude = read_i32(payload + 4) * 1.0e-7;
-            process.longitude = read_i32(payload + 8) * 1.0e-7;
-            process.altitude = read_i32(payload + 12) * 0.001;
-            process.north = read_i16(payload + 20) * 0.01;
-            process.east = read_i16(payload + 22) * 0.01;
-            process.down = read_i16(payload + 24) * 0.01;
-            publish_dis(process);
-        } else if (message_id == 30 && payload_len >= 16) {
-            process.roll = read_float(payload + 4);
-            process.pitch = read_float(payload + 8);
-            process.yaw = read_float(payload + 12);
-        }
-        i += packet_len;
-    }
 }
 
 bool start_vehicle(const Vehicle& vehicle) {
@@ -383,6 +238,31 @@ bool start_vehicle(const Vehicle& vehicle) {
         return false;
     }
 
+    const unsigned short local_port = static_cast<unsigned short>(20000 + vehicle.instance);
+    SOCKET telemetry = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (telemetry == INVALID_SOCKET) {
+        status = "Could not create telemetry socket (Winsock " + std::to_string(WSAGetLastError()) + ").";
+        append_log("ERROR: " + status); return false;
+    }
+    // Windows can report ICMP port-unreachable responses from UDP destinations
+    // as WSAECONNRESET on a later recvfrom() using this same socket.
+    BOOL report_udp_resets = FALSE;
+    DWORD ioctl_bytes = 0;
+    if (WSAIoctl(telemetry, SIO_UDP_CONNRESET, &report_udp_resets, sizeof(report_udp_resets),
+                 nullptr, 0, &ioctl_bytes, nullptr, nullptr) == SOCKET_ERROR) {
+        append_log("[" + vehicle.name + "][UDP] could not disable UDP reset notifications (Winsock " +
+                   std::to_string(WSAGetLastError()) + ")");
+    }
+    sockaddr_in local{}; local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK); local.sin_port = htons(local_port);
+    u_long nonblocking = 1;
+    if (bind(telemetry, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR ||
+        ioctlsocket(telemetry, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+        const int error = WSAGetLastError(); closesocket(telemetry);
+        status = "Could not bind SITL telemetry port " + std::to_string(local_port) + " (Winsock " + std::to_string(error) + ").";
+        append_log("ERROR: " + status); return false;
+    }
+
     const fs::path generated_defaults = work_dir / L"launcher_defaults.parm";
     try {
         std::ofstream output(generated_defaults, std::ios::binary | std::ios::trunc);
@@ -397,6 +277,7 @@ bool start_vehicle(const Vehicle& vehicle) {
                << "SIM_WIND_TURB," << main_config.wind_gust << "\n";
         if (!output) throw std::runtime_error("could not write wind settings");
     } catch (const std::exception& error) {
+        closesocket(telemetry);
         status = std::string("Could not prepare SITL wind settings: ") + error.what();
         append_log("ERROR: " + status);
         return false;
@@ -408,6 +289,7 @@ bool start_vehicle(const Vehicle& vehicle) {
     HANDLE out_read = nullptr, out_write = nullptr, err_read = nullptr, err_write = nullptr;
     if (!CreatePipe(&out_read, &out_write, &security, 0) ||
         !CreatePipe(&err_read, &err_write, &security, 0)) {
+        closesocket(telemetry);
         if (out_read) CloseHandle(out_read);
         if (out_write) CloseHandle(out_write);
         if (err_read) CloseHandle(err_read);
@@ -421,6 +303,7 @@ bool start_vehicle(const Vehicle& vehicle) {
     HANDLE null_input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (null_input == INVALID_HANDLE_VALUE) {
+        closesocket(telemetry);
         CloseHandle(out_read); CloseHandle(out_write);
         CloseHandle(err_read); CloseHandle(err_write);
         status = "Could not prepare SITL standard input (Windows error " + std::to_string(GetLastError()) + ").";
@@ -434,10 +317,8 @@ bool start_vehicle(const Vehicle& vehicle) {
     command += L" --defaults " + quote_arg(generated_defaults.wstring());
     command += L" --home " + quote_arg(widen(home_argument(vehicle))) +
         L" --instance " + std::to_wstring(vehicle.instance);
-    if (vehicle.udp_output) {
-        const std::string serial = "udpclient:" + vehicle.udp_ip + ":" + std::to_string(vehicle.udp_port);
-        command += L" --serial0 " + quote_arg(widen(serial));
-    }
+    const std::string serial = "udpclient:127.0.0.1:" + std::to_string(local_port);
+    command += L" --serial0 " + quote_arg(widen(serial));
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
     mutable_command.push_back(L'\0');
 
@@ -457,6 +338,7 @@ bool start_vehicle(const Vehicle& vehicle) {
     if (!created) {
         CloseHandle(out_read);
         CloseHandle(err_read);
+        closesocket(telemetry);
         status = "Windows could not start " + vehicle.name + " (error " + std::to_string(error) + ").";
         append_log("ERROR: " + status);
         return false;
@@ -472,6 +354,9 @@ bool start_vehicle(const Vehicle& vehicle) {
     process->thread = info.hThread;
     process->name = vehicle.name;
     process->instance = vehicle.instance;
+    process->vehicle_type = vehicle.type;
+    process->telemetry_socket = telemetry;
+    process->telemetry_port = local_port;
     process->out = {out_read, {}, "stdout"};
     process->err = {err_read, {}, "stderr"};
     append_log("[" + vehicle.name + "] started " + narrow(exe.filename().wstring()) +
@@ -479,6 +364,13 @@ bool start_vehicle(const Vehicle& vehicle) {
     status = "Started " + vehicle.name + " (instance " + std::to_string(vehicle.instance) + ").";
     processes.push_back(std::move(process));
     return true;
+}
+
+void close_telemetry_socket(RunningProcess& process) {
+    if (process.telemetry_socket == INVALID_SOCKET) return;
+    closesocket(process.telemetry_socket);
+    process.telemetry_socket = INVALID_SOCKET;
+    process.has_sitl_endpoint = false;
 }
 
 void stop_process(RunningProcess& process) {
@@ -497,6 +389,7 @@ void stop_process(RunningProcess& process) {
         }
     }
     process.running = false;
+    close_telemetry_socket(process);
     read_pipe(process, process.out, true);
     read_pipe(process, process.err, true);
     append_log("[" + process.name + "] stopped");
@@ -517,8 +410,28 @@ void stop_all() {
     status = count ? "Stopped " + std::to_string(count) + " SITL process(es)." : "No SITL processes are running.";
 }
 
+void poll_telemetry(RunningProcess& process) {
+    if (process.telemetry_socket == INVALID_SOCKET) return;
+    std::array<unsigned char, 65536> packet{};
+    for (;;) {
+        sockaddr_in sender{};
+        int sender_length = sizeof(sender);
+        const int received = recvfrom(process.telemetry_socket, reinterpret_cast<char*>(packet.data()),
+            static_cast<int>(packet.size()), 0, reinterpret_cast<sockaddr*>(&sender), &sender_length);
+        if (received == SOCKET_ERROR) {
+            const int error = WSAGetLastError();
+            if (error != WSAEWOULDBLOCK && error != WSAECONNRESET)
+                append_log("[" + process.name + "][UDP] receive error " + std::to_string(error));
+            break;
+        }
+        if (received == 0) break;
+        ArduHarness::handle_mavlink(process, packet.data(), static_cast<size_t>(received), sender, main_config);
+    }
+}
+
 void refresh_processes() {
     for (auto& process : processes) {
+        poll_telemetry(*process);
         read_pipe(*process, process->out);
         read_pipe(*process, process->err);
         if (!process->running) continue;
@@ -527,99 +440,12 @@ void refresh_processes() {
             DWORD exit_code = 0;
             GetExitCodeProcess(process->process, &exit_code);
             process->running = false;
+            close_telemetry_socket(*process);
             read_pipe(*process, process->out, true);
             read_pipe(*process, process->err, true);
             append_log("[" + process->name + "] exited with code " + std::to_string(exit_code));
             status = process->name + " exited (code " + std::to_string(exit_code) + ").";
         }
-    }
-}
-
-bool save_config(const fs::path& path, const std::vector<Vehicle>& items) {
-    json root;
-    root["version"] = 1;
-    root["main_settings"] = {
-        {"mavlink_forward", main_config.mavlink_forward}, {"mavlink_ip", main_config.mavlink_ip},
-        {"mavlink_port", main_config.mavlink_port}, {"dis_enabled", main_config.dis_enabled},
-        {"dis_ip", main_config.dis_ip}, {"dis_port", main_config.dis_port},
-        {"dis_site", main_config.dis_site}, {"dis_application", main_config.dis_application},
-        {"exercise_id", main_config.exercise_id}, {"wind_speed", main_config.wind_speed},
-        {"wind_direction", main_config.wind_direction}, {"wind_gust", main_config.wind_gust}
-    };
-    root["vehicles"] = json::array();
-    for (const auto& v : items) {
-        root["vehicles"].push_back({{"name", v.name}, {"type", type_name(v.type)},
-            {"model", v.model}, {"param_file", v.param_file}, {"instance", v.instance},
-            {"latitude", v.latitude}, {"longitude", v.longitude},
-            {"altitude", v.altitude}, {"heading", v.heading}, {"udp_output", v.udp_output},
-            {"udp_ip", v.udp_ip}, {"udp_port", v.udp_port}});
-    }
-    try {
-        std::ofstream output(path, std::ios::binary);
-        if (!output) throw std::runtime_error("could not open file for writing");
-        output << root.dump(2) << '\n';
-        status = "Saved fleet to " + narrow(path.wstring());
-        append_log(status);
-        return true;
-    } catch (const std::exception& error) {
-        status = "Could not save fleet: " + std::string(error.what());
-        append_log("ERROR: " + status);
-        return false;
-    }
-}
-
-bool load_config(const fs::path& path) {
-    try {
-        std::ifstream input(path, std::ios::binary);
-        if (!input) throw std::runtime_error("could not open file");
-        const json root = json::parse(input);
-        if (root.contains("main_settings")) {
-            const auto& settings = root.at("main_settings");
-            main_config.mavlink_forward = settings.value("mavlink_forward", true);
-            main_config.mavlink_ip = settings.value("mavlink_ip", std::string("127.0.0.1"));
-            main_config.mavlink_port = settings.value("mavlink_port", 14550);
-            main_config.dis_enabled = settings.value("dis_enabled", false);
-            main_config.dis_ip = settings.value("dis_ip", std::string("127.0.0.1"));
-            main_config.dis_port = settings.value("dis_port", 3000);
-            main_config.dis_site = settings.value("dis_site", 1);
-            main_config.dis_application = settings.value("dis_application", 1);
-            main_config.exercise_id = settings.value("exercise_id", 1);
-            main_config.wind_speed = settings.value("wind_speed", 0.0);
-            main_config.wind_direction = settings.value("wind_direction", 0.0);
-            main_config.wind_gust = settings.value("wind_gust", 0.0);
-        }
-        std::vector<Vehicle> loaded;
-        for (const auto& item : root.at("vehicles")) {
-            Vehicle v;
-            v.name = item.value("name", std::string("Platform"));
-            v.type = parse_type(item.value("type", std::string("Plane")));
-            v.model = item.value("model", model_default(v.type));
-            v.param_file = item.value("param_file", std::string{});
-            v.instance = item.value("instance", static_cast<int>(loaded.size()));
-            v.latitude = item.value("latitude", 0.0);
-            v.longitude = item.value("longitude", 0.0);
-            v.altitude = item.value("altitude", 0.0);
-            v.heading = item.value("heading", 0.0);
-            v.udp_output = item.value("udp_output", true);
-            v.udp_ip = item.value("udp_ip", std::string("127.0.0.1"));
-            v.udp_port = item.value("udp_port", 14550);
-            loaded.push_back(std::move(v));
-        }
-        if (loaded.size() > 64) throw std::runtime_error("a fleet can have at most 64 platforms");
-        for (size_t i = 0; i < loaded.size(); ++i) {
-            if (loaded[i].instance < 0) throw std::runtime_error("instance numbers must be nonnegative");
-            for (size_t j = i + 1; j < loaded.size(); ++j)
-                if (loaded[i].instance == loaded[j].instance)
-                    throw std::runtime_error("every platform must have a unique instance number");
-        }
-        vehicles = std::move(loaded);
-        status = "Loaded fleet from " + narrow(path.wstring());
-        append_log(status);
-        return true;
-    } catch (const std::exception& error) {
-        status = "Could not load fleet: " + std::string(error.what());
-        append_log("ERROR: " + status);
-        return false;
     }
 }
 
@@ -672,13 +498,13 @@ void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
     ImGui::SetNextItemWidth(-1);
     if (ImGui::Combo("Vehicle type", &selected_type, types, IM_ARRAYSIZE(types))) {
         v.type = static_cast<VehicleType>(selected_type);
-        v.model = model_default(v.type);
+        v.model = default_model(v.type);
     }
     char model[128]{};
     strncpy_s(model, v.model.c_str(), _TRUNCATE);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::InputText("SITL model", model, sizeof(model))) v.model = model;
-    ImGui::TextDisabled("Executable: %s", narrow(executable_name(v.type)).c_str());
+    ImGui::TextDisabled("Executable: %s", narrow(vehicle_executable_name(v.type)).c_str());
 
     ImGui::SetNextItemWidth(-1);
     ImGui::InputInt("SITL instance / port offset", &v.instance);
@@ -693,18 +519,6 @@ void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
     ImGui::InputDouble("Altitude (m)", &v.altitude, 1, 10, "%.2f");
     ImGui::SetNextItemWidth(-1);
     ImGui::InputDouble("Heading (degrees)", &v.heading, 1, 10, "%.2f");
-
-    ImGui::Spacing();
-    ImGui::Text("NETWORK OUTPUT");
-    ImGui::Checkbox("Send MAVLink over UDP", &v.udp_output);
-    if (v.udp_output) {
-        char udp_ip[64]{};
-        strncpy_s(udp_ip, v.udp_ip.c_str(), _TRUNCATE);
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::InputText("Destination IPv4", udp_ip, sizeof(udp_ip))) v.udp_ip = udp_ip;
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputInt("Destination UDP port", &v.udp_port);
-    }
 
     ImGui::Spacing();
     ImGui::Text("PARAMETERS");
@@ -738,11 +552,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     }
 
-    if (!glfwInit()) return 1;
+    WSADATA winsock_data{};
+    if (WSAStartup(MAKEWORD(2, 2), &winsock_data) != 0) return 1;
+
+    if (!glfwInit()) { WSACleanup(); return 1; }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
     GLFWwindow* window = glfwCreateWindow(1500, 900, "ArduHarness - SITL Fleet Launcher", nullptr, nullptr);
-    if (!window) { glfwTerminate(); return 1; }
+    if (!window) { glfwTerminate(); WSACleanup(); return 1; }
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
     IMGUI_CHECKVERSION();
@@ -792,13 +609,30 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             constexpr wchar_t filter[] = L"ArduHarness fleet (*.json)\0*.json\0All files (*.*)\0*.*\0\0";
             if (auto file = choose_file(false, filter, L"json")) {
                 stop_all();
-                if (load_config(*file)) selected_vehicle = -1;
+                std::string error;
+                if (ConfigStore::load(*file, main_config, vehicles, error)) {
+                    status = "Loaded fleet from " + narrow(file->wstring());
+                    append_log(status);
+                    selected_vehicle = -1;
+                } else {
+                    status = "Could not load fleet: " + error;
+                    append_log("ERROR: " + status);
+                }
             }
         }
         ImGui::SameLine();
         if (ImGui::Button("Save", ImVec2(70, 36))) {
             constexpr wchar_t filter[] = L"ArduHarness fleet (*.json)\0*.json\0All files (*.*)\0*.*\0\0";
-            if (auto file = choose_file(true, filter, L"json")) save_config(*file, vehicles);
+            if (auto file = choose_file(true, filter, L"json")) {
+                std::string error;
+                if (ConfigStore::save(*file, main_config, vehicles, error)) {
+                    status = "Saved fleet to " + narrow(file->wstring());
+                    append_log(status);
+                } else {
+                    status = "Could not save fleet: " + error;
+                    append_log("ERROR: " + status);
+                }
+            }
         }
         ImGui::SameLine();
         ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 184.0f);
@@ -810,7 +644,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (ImGui::Button("Stop all", ImVec2(78, 36))) stop_all();
         ImGui::PopStyleColor();
         ImGui::EndChild();
-        ImGui::Separator();
 
         const float content_height = ImGui::GetContentRegionAvail().y;
         const float left_width = ImGui::GetContentRegionAvail().x * 0.43f;
@@ -839,7 +672,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 ImGui::BeginChild("EntityCard", ImVec2(card_width, 116), ImGuiChildFlags_Borders);
                 const char* card_name = vehicles[i].name.empty() ? "Unnamed platform" : vehicles[i].name.c_str();
                 if (ImGui::Button(card_name, ImVec2(-1, 32))) selected_vehicle = static_cast<int>(i);
-                ImGui::TextDisabled("%s  /  %s", type_name(vehicles[i].type), vehicles[i].model.c_str());
+                ImGui::TextDisabled("%s  /  %s", vehicle_type_name(vehicles[i].type), vehicles[i].model.c_str());
                 ImGui::Text("Instance %d", vehicles[i].instance);
                 if (is_running_instance(vehicles[i].instance)) {
                     ImGui::SameLine();
@@ -861,22 +694,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
         ImGui::SameLine();
         ImGui::BeginChild("OutputWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders);
-        ImGui::Text("Logs");
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 62.0f);
-        if (ImGui::SmallButton("Clear")) log_lines.clear();
-        ImGui::Separator();
         const float output_height = ImGui::GetContentRegionAvail().y;
-        ImGui::BeginChild("LogScroll", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 3));
-        for (const auto& line : log_lines) ImGui::TextUnformatted(line.c_str());
-        ImGui::PopStyleVar();
-        if (scroll_log_to_bottom) ImGui::SetScrollHereY(1.0f);
-        scroll_log_to_bottom = false;
-        ImGui::EndChild();
-        ImGui::BeginChild("EnvironmentSettings", ImVec2(0, 0), ImGuiChildFlags_Borders);
-        ImGui::Text("Wind settings");
-        ImGui::TextDisabled("Applied to SITL at launch");
+        ImGui::BeginChild("EnvironmentSettings", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders);
+        ImGui::Text("Settings");
+        ImGui::Separator();
+        ImGui::TextDisabled("Wind Conditions");
         ImGui::SetNextItemWidth(150);
         ImGui::InputDouble("Wind speed (m/s)", &main_config.wind_speed, 0.5, 2.0, "%.2f");
         main_config.wind_speed = std::max(0.0, main_config.wind_speed);
@@ -886,6 +708,47 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         ImGui::SetNextItemWidth(150);
         ImGui::InputDouble("Wind gust / turbulence (m/s)", &main_config.wind_gust, 0.1, 1.0, "%.2f");
         main_config.wind_gust = std::max(0.0, main_config.wind_gust);
+        ImGui::Separator();
+        ImGui::Text("Network outputs");
+        ImGui::Checkbox("Forward MAVLink to UDP", &main_config.mavlink_forward);
+        if (main_config.mavlink_forward) {
+            char mav_ip[64]{}; strncpy_s(mav_ip, main_config.mavlink_ip.c_str(), _TRUNCATE);
+            ImGui::SetNextItemWidth(150);
+            if (ImGui::InputText("MAVLink destination IPv4", mav_ip, sizeof(mav_ip))) main_config.mavlink_ip = mav_ip;
+            ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+            ImGui::InputInt("MAVLink port", &main_config.mavlink_port);
+            main_config.mavlink_port = std::clamp(main_config.mavlink_port, 1, 65535);
+        }
+        ImGui::Separator();
+        ImGui::Checkbox("Publish DIS Entity State PDU", &main_config.dis_enabled);
+        if (main_config.dis_enabled) {
+            char dis_ip[64]{}; strncpy_s(dis_ip, main_config.dis_ip.c_str(), _TRUNCATE);
+            ImGui::SetNextItemWidth(150);
+            if (ImGui::InputText("DIS destination IPv4", dis_ip, sizeof(dis_ip))) main_config.dis_ip = dis_ip;
+            ImGui::SameLine(); ImGui::SetNextItemWidth(90);
+            ImGui::InputInt("DIS UDP port", &main_config.dis_port);
+            main_config.dis_port = std::clamp(main_config.dis_port, 1, 65535);
+            ImGui::SetNextItemWidth(90); ImGui::InputInt("DIS site ID", &main_config.dis_site);
+            main_config.dis_site = std::clamp(main_config.dis_site, 0, 65535);
+            ImGui::SameLine(); ImGui::SetNextItemWidth(90); ImGui::InputInt("Application ID", &main_config.dis_application);
+            main_config.dis_application = std::clamp(main_config.dis_application, 0, 65535);
+            ImGui::SetNextItemWidth(90); ImGui::InputInt("Exercise ID", &main_config.exercise_id);
+            main_config.exercise_id = std::clamp(main_config.exercise_id, 0, 255);
+            ImGui::TextDisabled("Entity ID is SITL instance + 1 for each platform.");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+        ImGui::BeginChild("LogScroll", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::Text("Logs");
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 62.0f);
+        if (ImGui::SmallButton("Clear")) log_lines.clear();
+        ImGui::Separator();
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 3));
+        for (const auto& line : log_lines) ImGui::TextUnformatted(line.c_str());
+        ImGui::PopStyleVar();
+        if (scroll_log_to_bottom) ImGui::SetScrollHereY(1.0f);
+        scroll_log_to_bottom = false;
         ImGui::EndChild();
         ImGui::EndChild();
         ImGui::End();
@@ -901,6 +764,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     stop_all();
+    for (auto& process : processes) {
+        if (process->telemetry_socket != INVALID_SOCKET) {
+            closesocket(process->telemetry_socket);
+            process->telemetry_socket = INVALID_SOCKET;
+        }
+    }
     if (process_job) {
         CloseHandle(process_job);
         process_job = nullptr;
@@ -910,5 +779,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     ImGui::DestroyContext();
     glfwDestroyWindow(window);
     glfwTerminate();
+    WSACleanup();
     return 0;
 }
