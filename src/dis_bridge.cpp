@@ -71,7 +71,7 @@ void publish_entity_state(const RunningProcess& process, const MainConfig& confi
     put_u16(pdu, 0);
     put_u16(pdu, static_cast<uint16_t>(std::clamp(config.dis_site, 0, 65535)));
     put_u16(pdu, static_cast<uint16_t>(std::clamp(config.dis_application, 0, 65535)));
-    put_u16(pdu, static_cast<uint16_t>((process.instance % 65534) + 1));
+    put_u16(pdu, static_cast<uint16_t>(process.sysid));
     pdu.push_back(1); // force ID
     pdu.push_back(0); // articulation parameter count
     pdu.push_back(1); // entity kind: platform
@@ -103,11 +103,11 @@ void publish_entity_state(const RunningProcess& process, const MainConfig& confi
 void handle_mavlink(RunningProcess& process, const unsigned char* data, size_t length,
                     const sockaddr_in& sender, const MainConfig& config) {
     in_addr configured_gcs_address{};
-    const bool has_configured_gcs = config.mavlink_forward &&
-        InetPtonA(AF_INET, config.mavlink_ip.c_str(), &configured_gcs_address) == 1;
+    const bool has_configured_gcs = process.mavlink_forward &&
+        InetPtonA(AF_INET, process.mavlink_ip.c_str(), &configured_gcs_address) == 1;
     const bool came_from_gcs = has_configured_gcs &&
         sender.sin_addr.s_addr == configured_gcs_address.s_addr &&
-        ntohs(sender.sin_port) == config.mavlink_port;
+        ntohs(sender.sin_port) == process.mavlink_port;
 
     if (came_from_gcs) {
         if (process.has_sitl_endpoint && process.telemetry_socket != INVALID_SOCKET)
@@ -121,11 +121,11 @@ void handle_mavlink(RunningProcess& process, const unsigned char* data, size_t l
     process.sitl_endpoint = sender;
     process.has_sitl_endpoint = true;
 
-    if (config.mavlink_forward && process.telemetry_socket != INVALID_SOCKET) {
+    if (process.mavlink_forward && process.telemetry_socket != INVALID_SOCKET) {
         sockaddr_in target{};
         target.sin_family = AF_INET;
-        target.sin_port = htons(static_cast<u_short>(config.mavlink_port));
-        if (InetPtonA(AF_INET, config.mavlink_ip.c_str(), &target.sin_addr) == 1)
+        target.sin_port = htons(static_cast<u_short>(process.mavlink_port));
+        if (InetPtonA(AF_INET, process.mavlink_ip.c_str(), &target.sin_addr) == 1)
             sendto(process.telemetry_socket, reinterpret_cast<const char*>(data), static_cast<int>(length), 0,
                    reinterpret_cast<sockaddr*>(&target), sizeof(target));
     }

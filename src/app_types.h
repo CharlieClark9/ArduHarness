@@ -12,6 +12,9 @@ struct Vehicle {
     VehicleType type = VehicleType::Plane;
     std::string model = "plane";
     std::string param_file;
+    bool mavlink_forward = true;
+    std::string mavlink_ip = "127.0.0.1";
+    int mavlink_port = 14550;
     int instance = 0;
     int sysid = 1;
     double latitude = 0;
@@ -21,9 +24,6 @@ struct Vehicle {
 };
 
 struct MainConfig {
-    bool mavlink_forward = true;
-    std::string mavlink_ip = "127.0.0.1";
-    int mavlink_port = 14550;
     bool dis_enabled = false;
     std::string dis_ip = "127.0.0.1";
     int dis_port = 3000;
@@ -48,6 +48,9 @@ struct RunningProcess {
     int instance = 0;
     int sysid = 1;
     VehicleType vehicle_type = VehicleType::Plane;
+    bool mavlink_forward = true;
+    std::string mavlink_ip = "127.0.0.1";
+    int mavlink_port = 14550;
     bool running = true;
     PipeReader out;
     PipeReader err;

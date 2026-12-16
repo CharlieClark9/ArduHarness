@@ -207,9 +207,9 @@ std::optional<std::string> validate_vehicle(const Vehicle& vehicle) {
         return "SITL instance number must be between 0 and 40000.";
     if (vehicle.sysid < 1 || vehicle.sysid > 255)
         return "MAVLink sysID must be between 1 and 255.";
-    if (main_config.mavlink_forward &&
-        (!valid_ipv4(main_config.mavlink_ip) || main_config.mavlink_port < 1 || main_config.mavlink_port > 65535))
-        return "Enter a valid MAVLink destination IPv4 address and port in Network settings.";
+    if (vehicle.mavlink_forward &&
+        (!valid_ipv4(vehicle.mavlink_ip) || vehicle.mavlink_port < 1 || vehicle.mavlink_port > 65535))
+        return "Enter a valid MAVLink destination IPv4 address and port for " + vehicle.name + ".";
     if (main_config.dis_enabled &&
         (!valid_ipv4(main_config.dis_ip) || main_config.dis_port < 1 || main_config.dis_port > 65535))
         return "Enter a valid DIS destination IPv4 address and port in Network settings.";
@@ -364,6 +364,9 @@ bool start_vehicle(const Vehicle& vehicle) {
     process->instance = vehicle.instance;
     process->sysid = vehicle.sysid;
     process->vehicle_type = vehicle.type;
+    process->mavlink_forward = vehicle.mavlink_forward;
+    process->mavlink_ip = vehicle.mavlink_ip;
+    process->mavlink_port = vehicle.mavlink_port;
     process->telemetry_socket = telemetry;
     process->telemetry_port = local_port;
     process->out = {out_read, {}, "stdout"};
@@ -561,6 +564,19 @@ void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
     ImGui::InputInt("##MAV_SYSID", &v.sysid);
     v.sysid = std::clamp(v.sysid, 1, 255);
     ImGui::Spacing();
+    ImGui::Text("MAVLINK NETWORK OUTPUT");
+    ImGui::Checkbox("Forward MAVLink to UDP", &v.mavlink_forward);
+    if (v.mavlink_forward) {
+        char mav_ip[64]{};
+        strncpy_s(mav_ip, v.mavlink_ip.c_str(), _TRUNCATE);
+        ImGui::SetNextItemWidth(180.0f);
+        if (ImGui::InputText("Destination IPv4", mav_ip, sizeof(mav_ip))) v.mavlink_ip = mav_ip;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100.0f);
+        ImGui::InputInt("UDP port", &v.mavlink_port);
+        v.mavlink_port = std::clamp(v.mavlink_port, 1, 65535);
+    }
+    ImGui::Spacing();
     ImGui::Text("HOME LOCATION");
     const float home_label_width = ImGui::CalcTextSize("Lng:").x;
     const float home_spacing = ImGui::GetStyle().ItemSpacing.x;
@@ -600,36 +616,205 @@ void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
     ImGui::PopID();
 }
 
-} // namespace
+void add_vehicle() {
+    Vehicle vehicle;
+    vehicle.name = "Platform " + std::to_string(vehicles.size() + 1);
+    vehicle.instance = next_instance();
+    vehicle.sysid = next_sysid();
+    vehicles.push_back(std::move(vehicle));
+    selected_vehicle = -1;
+}
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    wchar_t module_path[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, module_path, static_cast<DWORD>(std::size(module_path)));
-    app_dir = fs::path(std::wstring(module_path, module_path + length)).parent_path();
-    std::error_code ec;
-    fs::create_directories(app_dir / L"sitl" / L"bin", ec);
-    process_job = CreateJobObjectW(nullptr, nullptr);
-    if (process_job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(process_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-            CloseHandle(process_job);
-            process_job = nullptr;
-        }
+void load_fleet() {
+    constexpr wchar_t filter[] = L"ArduHarness fleet (*.json)\0*.json\0All files (*.*)\0*.*\0\0";
+    const auto file = choose_file(false, filter, L"json");
+    if (!file) return;
+
+    stop_all();
+    std::string error;
+    if (ConfigStore::load(*file, main_config, vehicles, error)) {
+        status = "Loaded fleet from " + narrow(file->wstring());
+        append_log(status);
+        selected_vehicle = -1;
+    } else {
+        status = "Could not load fleet: " + error;
+        append_log("ERROR: " + status);
     }
+}
 
-    WSADATA winsock_data{};
-    if (WSAStartup(MAKEWORD(2, 2), &winsock_data) != 0) return 1;
+void save_fleet() {
+    constexpr wchar_t filter[] = L"ArduHarness fleet (*.json)\0*.json\0All files (*.*)\0*.*\0\0";
+    const auto file = choose_file(true, filter, L"json");
+    if (!file) return;
 
-    if (!glfwInit()) { WSACleanup(); return 1; }
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-    GLFWwindow* window = glfwCreateWindow(1500, 900, "ArduHarness - SITL Fleet Launcher", nullptr, nullptr);
-    if (!window) { glfwTerminate(); WSACleanup(); return 1; }
-    glfwMakeContextCurrent(window);
-    glfwSwapInterval(1);
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    std::string error;
+    if (ConfigStore::save(*file, main_config, vehicles, error)) {
+        status = "Saved fleet to " + narrow(file->wstring());
+        append_log(status);
+    } else {
+        status = "Could not save fleet: " + error;
+        append_log("ERROR: " + status);
+    }
+}
+
+void draw_application_toolbar() {
+    ImGui::BeginChild("ApplicationBar", ImVec2(0, 62), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetCursorPosY(11);
+    if (ImGui::Button("+  Platform", ImVec2(112, 36))) add_vehicle();
+    ImGui::SameLine();
+    if (ImGui::Button("Load", ImVec2(70, 36))) load_fleet();
+    ImGui::SameLine();
+    if (ImGui::Button("Save", ImVec2(70, 36))) save_fleet();
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 184.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.36f, 0.24f, 1.0f));
+    if (ImGui::Button("Start all", ImVec2(82, 36))) start_all();
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.39f, 0.18f, 0.20f, 1.0f));
+    if (ImGui::Button("Stop all", ImVec2(78, 36))) stop_all();
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+}
+
+void draw_vehicle_card(size_t index, float card_width) {
+    ImGui::PushID(static_cast<int>(index));
+    ImGui::BeginChild("EntityCard", ImVec2(card_width, 116), ImGuiChildFlags_Borders);
+    const Vehicle& vehicle = vehicles[index];
+    const char* card_name = vehicle.name.empty() ? "Unnamed platform" : vehicle.name.c_str();
+    if (ImGui::Button(card_name, ImVec2(-1, 32))) selected_vehicle = static_cast<int>(index);
+    ImGui::TextDisabled("%s  /  %s", vehicle_type_name(vehicle.type), vehicle.model.c_str());
+    ImGui::Text("MAV_SYSID %d", vehicle.sysid);
+    if (is_running_instance(vehicle.instance)) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
+    } else {
+        ImGui::SameLine();
+        ImGui::TextDisabled("STOPPED");
+    }
+    const std::string param_label = vehicle.param_file.empty()
+        ? "Built-in parameter defaults" : fs::u8path(vehicle.param_file).filename().string();
+    ImGui::TextDisabled("%s", param_label.c_str());
+    ImGui::EndChild();
+    ImGui::PopID();
+}
+
+void draw_vehicle_cards() {
+    ImGui::Text("Platforms");
+    ImGui::Separator();
+    ImGui::BeginChild("EntityCards", ImVec2(0, 0), ImGuiChildFlags_None);
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float card_width = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+    for (size_t i = 0; i < vehicles.size(); ++i) {
+        draw_vehicle_card(i, card_width);
+        if ((i % 2) == 0 && i + 1 < vehicles.size()) ImGui::SameLine();
+    }
+    ImGui::EndChild();
+}
+
+void draw_fleet_workspace(float content_height) {
+    const float left_width = ImGui::GetContentRegionAvail().x * 0.43f;
+    ImGui::BeginChild("FleetWorkspace", ImVec2(left_width, content_height), ImGuiChildFlags_Borders);
+    if (selected_vehicle >= static_cast<int>(vehicles.size())) selected_vehicle = -1;
+    if (selected_vehicle >= 0) {
+        bool remove = false;
+        bool go_back = false;
+        ImGui::BeginChild("EntityEditor", ImVec2(0, 0), ImGuiChildFlags_None);
+        edit_vehicle(vehicles[static_cast<size_t>(selected_vehicle)], static_cast<size_t>(selected_vehicle), remove, go_back);
+        ImGui::EndChild();
+        if (go_back) selected_vehicle = -1;
+        if (remove) {
+            stop_instance(vehicles[static_cast<size_t>(selected_vehicle)].instance);
+            vehicles.erase(vehicles.begin() + selected_vehicle);
+            selected_vehicle = -1;
+        }
+    } else {
+        draw_vehicle_cards();
+    }
+    ImGui::EndChild();
+}
+
+void draw_environment_settings(float output_height) {
+    ImGui::Text("Settings");
+    ImGui::BeginChild("EnvironmentSettings", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders);
+    ImGui::TextDisabled("Wind Conditions");
+    ImGui::SetNextItemWidth(150);
+    ImGui::InputDouble("Wind speed (m/s)", &main_config.wind_speed, 0.5, 2.0, "%.2f");
+    main_config.wind_speed = std::max(0.0, main_config.wind_speed);
+    ImGui::SetNextItemWidth(150);
+    ImGui::InputDouble("Wind direction (degrees from)", &main_config.wind_direction, 1.0, 10.0, "%.1f");
+    main_config.wind_direction = std::fmod(std::fmod(main_config.wind_direction, 360.0) + 360.0, 360.0);
+    ImGui::SetNextItemWidth(150);
+    ImGui::InputDouble("Wind gust / turbulence (m/s)", &main_config.wind_gust, 0.1, 1.0, "%.2f");
+    main_config.wind_gust = std::max(0.0, main_config.wind_gust);
+    ImGui::Spacing();
+    ImGui::Text("Distributed Interactive Simulation");
+    ImGui::Separator();
+    ImGui::Checkbox("Publish DIS Entity State PDU", &main_config.dis_enabled);
+    if (main_config.dis_enabled) {
+        char dis_ip[64]{};
+        strncpy_s(dis_ip, main_config.dis_ip.c_str(), _TRUNCATE);
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::InputText("DIS destination IPv4", dis_ip, sizeof(dis_ip))) main_config.dis_ip = dis_ip;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputInt("DIS UDP port", &main_config.dis_port);
+        main_config.dis_port = std::clamp(main_config.dis_port, 1, 65535);
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputInt("DIS site ID", &main_config.dis_site);
+        main_config.dis_site = std::clamp(main_config.dis_site, 0, 65535);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputInt("Application ID", &main_config.dis_application);
+        main_config.dis_application = std::clamp(main_config.dis_application, 0, 65535);
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputInt("Exercise ID", &main_config.exercise_id);
+        main_config.exercise_id = std::clamp(main_config.exercise_id, 0, 255);
+        ImGui::TextDisabled("Entity ID matches each platform's MAVLink sysID.");
+    }
+    ImGui::EndChild();
+}
+
+void draw_log_panel() {
+    ImGui::Spacing();
+    ImGui::Text("Logs");
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 62.0f);
+    if (ImGui::SmallButton("Clear")) log_lines.clear();
+    ImGui::BeginChild("LogScroll", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 3));
+    for (const auto& line : log_lines) ImGui::TextUnformatted(line.c_str());
+    ImGui::PopStyleVar();
+    if (scroll_log_to_bottom) ImGui::SetScrollHereY(1.0f);
+    scroll_log_to_bottom = false;
+    ImGui::EndChild();
+}
+
+void draw_output_workspace(float content_height) {
+    ImGui::BeginChild("OutputWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    draw_environment_settings(ImGui::GetContentRegionAvail().y);
+    draw_log_panel();
+    ImGui::EndChild();
+}
+
+void draw_main_window() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->Pos);
+    ImGui::SetNextWindowSize(viewport->Size);
+    constexpr ImGuiWindowFlags root_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
+        ImGuiWindowFlags_NoNavFocus;
+    ImGui::Begin("ArduHarnessRoot", nullptr, root_flags);
+    draw_application_toolbar();
+    const float content_height = ImGui::GetContentRegionAvail().y;
+    draw_fleet_workspace(content_height);
+    ImGui::SameLine();
+    draw_output_workspace(content_height);
+    ImGui::End();
+}
+
+void configure_imgui_style() {
     ImGui::StyleColorsDark();
     ImGui::GetStyle().WindowRounding = 0;
     ImGui::GetStyle().ChildRounding = 6;
@@ -644,191 +829,63 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     ImGui::GetStyle().Colors[ImGuiCol_Button] = ImVec4(0.12f, 0.19f, 0.26f, 1.0f);
     ImGui::GetStyle().Colors[ImGuiCol_ButtonHovered] = ImVec4(0.18f, 0.31f, 0.42f, 1.0f);
     ImGui::GetStyle().Colors[ImGuiCol_Header] = ImVec4(0.12f, 0.19f, 0.26f, 1.0f);
+}
+
+void prepare_application_files() {
+    wchar_t module_path[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, module_path, static_cast<DWORD>(std::size(module_path)));
+    app_dir = fs::path(std::wstring(module_path, module_path + length)).parent_path();
+    std::error_code ec;
+    fs::create_directories(app_dir / L"sitl" / L"bin", ec);
+    process_job = CreateJobObjectW(nullptr, nullptr);
+    if (process_job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(process_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            CloseHandle(process_job);
+            process_job = nullptr;
+        }
+    }
+}
+
+GLFWwindow* create_application_window() {
+    if (!glfwInit()) return nullptr;
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
+    GLFWwindow* window = glfwCreateWindow(1500, 900, "ArduHarness - SITL Fleet Launcher", nullptr, nullptr);
+    if (!window) {
+        glfwTerminate();
+        return nullptr;
+    }
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    configure_imgui_style();
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 130");
+    return window;
+}
 
-    while (!glfwWindowShouldClose(window)) {
-        glfwPollEvents();
-        refresh_processes();
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        ImGui::NewFrame();
-        const ImGuiViewport* viewport = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(viewport->Pos);
-        ImGui::SetNextWindowSize(viewport->Size);
-        constexpr ImGuiWindowFlags root_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
-            ImGuiWindowFlags_NoNavFocus;
-        ImGui::Begin("ArduHarnessRoot", nullptr, root_flags);
+void render_frame(GLFWwindow* window) {
+    glfwPollEvents();
+    refresh_processes();
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+    draw_main_window();
 
-        ImGui::BeginChild("ApplicationBar", ImVec2(0, 62), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-        ImGui::SetCursorPosY(11);
-        if (ImGui::Button("+  Platform", ImVec2(112, 36))) {
-            Vehicle vehicle;
-            vehicle.name = "Platform " + std::to_string(vehicles.size() + 1);
-            vehicle.instance = next_instance();
-            vehicle.sysid = next_sysid();
-            vehicles.push_back(std::move(vehicle));
-            selected_vehicle = -1;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Load", ImVec2(70, 36))) {
-            constexpr wchar_t filter[] = L"ArduHarness fleet (*.json)\0*.json\0All files (*.*)\0*.*\0\0";
-            if (auto file = choose_file(false, filter, L"json")) {
-                stop_all();
-                std::string error;
-                if (ConfigStore::load(*file, main_config, vehicles, error)) {
-                    status = "Loaded fleet from " + narrow(file->wstring());
-                    append_log(status);
-                    selected_vehicle = -1;
-                } else {
-                    status = "Could not load fleet: " + error;
-                    append_log("ERROR: " + status);
-                }
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Save", ImVec2(70, 36))) {
-            constexpr wchar_t filter[] = L"ArduHarness fleet (*.json)\0*.json\0All files (*.*)\0*.*\0\0";
-            if (auto file = choose_file(true, filter, L"json")) {
-                std::string error;
-                if (ConfigStore::save(*file, main_config, vehicles, error)) {
-                    status = "Saved fleet to " + narrow(file->wstring());
-                    append_log(status);
-                } else {
-                    status = "Could not save fleet: " + error;
-                    append_log("ERROR: " + status);
-                }
-            }
-        }
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 184.0f);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.36f, 0.24f, 1.0f));
-        if (ImGui::Button("Start all", ImVec2(82, 36))) start_all();
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.39f, 0.18f, 0.20f, 1.0f));
-        if (ImGui::Button("Stop all", ImVec2(78, 36))) stop_all();
-        ImGui::PopStyleColor();
-        ImGui::EndChild();
+    ImGui::Render();
+    int width = 0, height = 0;
+    glfwGetFramebufferSize(window, &width, &height);
+    glViewport(0, 0, width, height);
+    glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    glfwSwapBuffers(window);
+}
 
-        const float content_height = ImGui::GetContentRegionAvail().y;
-        const float left_width = ImGui::GetContentRegionAvail().x * 0.43f;
-        ImGui::BeginChild("FleetWorkspace", ImVec2(left_width, content_height), ImGuiChildFlags_Borders);
-        if (selected_vehicle >= static_cast<int>(vehicles.size())) selected_vehicle = -1;
-        if (selected_vehicle >= 0) {
-            bool remove = false;
-            bool go_back = false;
-            ImGui::BeginChild("EntityEditor", ImVec2(0, 0), ImGuiChildFlags_None);
-            edit_vehicle(vehicles[static_cast<size_t>(selected_vehicle)], static_cast<size_t>(selected_vehicle), remove, go_back);
-            ImGui::EndChild();
-            if (go_back) selected_vehicle = -1;
-            if (remove) {
-                stop_instance(vehicles[static_cast<size_t>(selected_vehicle)].instance);
-                vehicles.erase(vehicles.begin() + selected_vehicle);
-                selected_vehicle = -1;
-            }
-        } else {
-            ImGui::Text("Platforms");
-            ImGui::Separator();
-            ImGui::BeginChild("EntityCards", ImVec2(0, 0), ImGuiChildFlags_None);
-            const float gap = ImGui::GetStyle().ItemSpacing.x;
-            const float card_width = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
-            for (size_t i = 0; i < vehicles.size(); ++i) {
-                ImGui::PushID(static_cast<int>(i));
-                ImGui::BeginChild("EntityCard", ImVec2(card_width, 116), ImGuiChildFlags_Borders);
-                const char* card_name = vehicles[i].name.empty() ? "Unnamed platform" : vehicles[i].name.c_str();
-                if (ImGui::Button(card_name, ImVec2(-1, 32))) selected_vehicle = static_cast<int>(i);
-                ImGui::TextDisabled("%s  /  %s", vehicle_type_name(vehicles[i].type), vehicles[i].model.c_str());
-                ImGui::Text("MAV_SYSID %d", vehicles[i].sysid);
-                if (is_running_instance(vehicles[i].instance)) {
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
-                } else {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("STOPPED");
-                }
-                const std::string param_label = vehicles[i].param_file.empty()
-                    ? "Built-in parameter defaults" : fs::u8path(vehicles[i].param_file).filename().string();
-                ImGui::TextDisabled("%s", param_label.c_str());
-                ImGui::EndChild();
-                ImGui::PopID();
-                if ((i % 2) == 0 && i + 1 < vehicles.size()) ImGui::SameLine();
-            }
-            ImGui::EndChild();
-        }
-        ImGui::EndChild();
-
-        ImGui::SameLine();
-        ImGui::BeginChild("OutputWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders,
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        const float output_height = ImGui::GetContentRegionAvail().y;
-        ImGui::Text("Settings");
-        ImGui::BeginChild("EnvironmentSettings", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders);
-        ImGui::TextDisabled("Wind Conditions");
-        ImGui::SetNextItemWidth(150);
-        ImGui::InputDouble("Wind speed (m/s)", &main_config.wind_speed, 0.5, 2.0, "%.2f");
-        main_config.wind_speed = std::max(0.0, main_config.wind_speed);
-        ImGui::SetNextItemWidth(150);
-        ImGui::InputDouble("Wind direction (degrees from)", &main_config.wind_direction, 1.0, 10.0, "%.1f");
-        main_config.wind_direction = std::fmod(std::fmod(main_config.wind_direction, 360.0) + 360.0, 360.0);
-        ImGui::SetNextItemWidth(150);
-        ImGui::InputDouble("Wind gust / turbulence (m/s)", &main_config.wind_gust, 0.1, 1.0, "%.2f");
-        main_config.wind_gust = std::max(0.0, main_config.wind_gust);
-        ImGui::Separator();
-        ImGui::Text("Network outputs");
-        ImGui::Checkbox("Forward MAVLink to UDP", &main_config.mavlink_forward);
-        if (main_config.mavlink_forward) {
-            char mav_ip[64]{}; strncpy_s(mav_ip, main_config.mavlink_ip.c_str(), _TRUNCATE);
-            ImGui::SetNextItemWidth(150);
-            if (ImGui::InputText("MAVLink destination IPv4", mav_ip, sizeof(mav_ip))) main_config.mavlink_ip = mav_ip;
-            ImGui::SameLine(); ImGui::SetNextItemWidth(90);
-            ImGui::InputInt("MAVLink port", &main_config.mavlink_port);
-            main_config.mavlink_port = std::clamp(main_config.mavlink_port, 1, 65535);
-        }
-        ImGui::Separator();
-        ImGui::Checkbox("Publish DIS Entity State PDU", &main_config.dis_enabled);
-        if (main_config.dis_enabled) {
-            char dis_ip[64]{}; strncpy_s(dis_ip, main_config.dis_ip.c_str(), _TRUNCATE);
-            ImGui::SetNextItemWidth(150);
-            if (ImGui::InputText("DIS destination IPv4", dis_ip, sizeof(dis_ip))) main_config.dis_ip = dis_ip;
-            ImGui::SameLine(); ImGui::SetNextItemWidth(90);
-            ImGui::InputInt("DIS UDP port", &main_config.dis_port);
-            main_config.dis_port = std::clamp(main_config.dis_port, 1, 65535);
-            ImGui::SetNextItemWidth(90); ImGui::InputInt("DIS site ID", &main_config.dis_site);
-            main_config.dis_site = std::clamp(main_config.dis_site, 0, 65535);
-            ImGui::SameLine(); ImGui::SetNextItemWidth(90); ImGui::InputInt("Application ID", &main_config.dis_application);
-            main_config.dis_application = std::clamp(main_config.dis_application, 0, 65535);
-            ImGui::SetNextItemWidth(90); ImGui::InputInt("Exercise ID", &main_config.exercise_id);
-            main_config.exercise_id = std::clamp(main_config.exercise_id, 0, 255);
-            ImGui::TextDisabled("Entity ID is SITL instance + 1 for each platform.");
-        }
-        ImGui::EndChild();
-        ImGui::Spacing();
-        ImGui::Text("Logs");
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 62.0f);
-        if (ImGui::SmallButton("Clear")) log_lines.clear();
-        ImGui::BeginChild("LogScroll", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 3));
-        for (const auto& line : log_lines) ImGui::TextUnformatted(line.c_str());
-        ImGui::PopStyleVar();
-        if (scroll_log_to_bottom) ImGui::SetScrollHereY(1.0f);
-        scroll_log_to_bottom = false;
-        ImGui::EndChild();
-        ImGui::EndChild();
-        ImGui::End();
-
-        ImGui::Render();
-        int width = 0, height = 0;
-        glfwGetFramebufferSize(window, &width, &height);
-        glViewport(0, 0, width, height);
-        glClearColor(0.08f, 0.09f, 0.11f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        glfwSwapBuffers(window);
-    }
-
+void shutdown_application(GLFWwindow* window) {
     stop_all();
     for (auto& process : processes) {
         if (process->telemetry_socket != INVALID_SOCKET) {
@@ -846,5 +903,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     glfwDestroyWindow(window);
     glfwTerminate();
     WSACleanup();
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    prepare_application_files();
+    WSADATA winsock_data{};
+    if (WSAStartup(MAKEWORD(2, 2), &winsock_data) != 0) return 1;
+
+    GLFWwindow* window = create_application_window();
+    if (!window) { WSACleanup(); return 1; }
+
+    while (!glfwWindowShouldClose(window)) render_frame(window);
+
+    shutdown_application(window);
     return 0;
 }
