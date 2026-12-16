@@ -25,6 +25,18 @@ FetchContent_Declare(nlohmann_json
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(glfw imgui nlohmann_json)
 
+# Open-DIS provides the DIS 7 PDU types and wire-format serialization.
+FetchContent_Declare(open_dis_cpp
+    GIT_REPOSITORY https://github.com/open-dis/open-dis-cpp.git
+    GIT_TAG v1.2.0
+    GIT_SHALLOW TRUE)
+set(BUILD_SHARED_LIBS OFF)
+set(BUILD_OPENDIS6 OFF)
+set(BUILD_OPENDIS7 ON)
+set(BUILD_EXAMPLES OFF)
+set(BUILD_TESTS OFF)
+FetchContent_MakeAvailable(open_dis_cpp)
+
 add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -46,7 +58,7 @@ add_executable(ArduHarness WIN32
     src/vehicle_types.h
 )
 target_compile_features(ArduHarness PRIVATE cxx_std_17)
-target_link_libraries(ArduHarness PRIVATE imgui nlohmann_json::nlohmann_json opengl32 comdlg32 ws2_32)
+target_link_libraries(ArduHarness PRIVATE imgui nlohmann_json::nlohmann_json OpenDIS7 opengl32 comdlg32 ws2_32)
 target_compile_definitions(ArduHarness PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
     ARDUHARNESS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 

@@ -1,8 +1,11 @@
 #include "dis_bridge.h"
 
+#include <dis7/EntityStatePdu.h>
+#include <dis7/utils/DataStream.h>
 #include <ws2tcpip.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -10,27 +13,6 @@
 
 namespace ArduHarness {
 namespace {
-void put_u16(std::vector<unsigned char>& out, uint16_t value) {
-    out.push_back(static_cast<unsigned char>(value >> 8));
-    out.push_back(static_cast<unsigned char>(value));
-}
-void put_u32(std::vector<unsigned char>& out, uint32_t value) {
-    out.push_back(static_cast<unsigned char>(value >> 24));
-    out.push_back(static_cast<unsigned char>(value >> 16));
-    out.push_back(static_cast<unsigned char>(value >> 8));
-    out.push_back(static_cast<unsigned char>(value));
-}
-void put_float(std::vector<unsigned char>& out, float value) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    put_u32(out, bits);
-}
-void put_double(std::vector<unsigned char>& out, double value) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    for (int shift = 56; shift >= 0; shift -= 8)
-        out.push_back(static_cast<unsigned char>(bits >> shift));
-}
 float read_float(const unsigned char* p) {
     const uint32_t bits = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
@@ -45,6 +27,93 @@ int32_t read_i32(const unsigned char* p) {
 }
 int16_t read_i16(const unsigned char* p) {
     return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+DIS::EntityType make_entity_type(unsigned char domain, unsigned char kind = 1) {
+    DIS::EntityType type;
+    type.setEntityKind(kind);
+    type.setDomain(domain);
+    type.setCountry(0);
+    type.setCategory(0);
+    type.setSubcategory(0);
+    type.setSpecific(0);
+    type.setExtra(0);
+    return type;
+}
+
+std::vector<char> serialize_entity_state(const RunningProcess& process, const MainConfig& config,
+                                         float vx, float vy, float vz,
+                                         double x, double y, double z) {
+    DIS::EntityStatePdu pdu;
+    pdu.setProtocolVersion(7);
+    pdu.setExerciseID(static_cast<unsigned char>(std::clamp(config.exercise_id, 0, 255)));
+    pdu.setPduType(1); // Entity State
+    pdu.setProtocolFamily(1); // Entity Information
+    pdu.setTimestamp(0);
+    pdu.setLength(144);
+    pdu.setPduStatus(0);
+    pdu.setPadding(0);
+
+    DIS::EntityID entity_id;
+    DIS::SimulationAddress simulation_address;
+    simulation_address.setSite(static_cast<unsigned short>(std::clamp(config.dis_site, 0, 65535)));
+    simulation_address.setApplication(static_cast<unsigned short>(std::clamp(config.dis_application, 0, 65535)));
+    entity_id.setSimulationAddress(simulation_address);
+    entity_id.setEntityNumber(static_cast<unsigned short>(process.sysid));
+    pdu.setEntityID(entity_id);
+
+    pdu.setForceId(1);
+    pdu.setEntityType(make_entity_type(
+        (process.vehicle_type == VehicleType::Boat || process.vehicle_type == VehicleType::Car) ? 3 : 2));
+    pdu.setAlternativeEntityType(make_entity_type(0, 0));
+
+    DIS::Vector3Float velocity;
+    velocity.setX(vx);
+    velocity.setY(vy);
+    velocity.setZ(vz);
+    pdu.setEntityLinearVelocity(velocity);
+
+    DIS::Vector3Double location;
+    location.setX(x);
+    location.setY(y);
+    location.setZ(z);
+    pdu.setEntityLocation(location);
+
+    DIS::EulerAngles orientation;
+    orientation.setPsi(static_cast<float>(process.yaw));
+    orientation.setTheta(static_cast<float>(process.pitch));
+    orientation.setPhi(static_cast<float>(process.roll));
+    pdu.setEntityOrientation(orientation);
+    pdu.setEntityAppearance(0);
+
+    DIS::DeadReckoningParameters dead_reckoning;
+    dead_reckoning.setDeadReckoningAlgorithm(0);
+    const std::array<unsigned char, 15> dead_reckoning_data{};
+    dead_reckoning.setParameters(dead_reckoning_data.data());
+    DIS::Vector3Float zero_vector;
+    zero_vector.setX(0.0f);
+    zero_vector.setY(0.0f);
+    zero_vector.setZ(0.0f);
+    dead_reckoning.setEntityLinearAcceleration(zero_vector);
+    dead_reckoning.setEntityAngularVelocity(zero_vector);
+    pdu.setDeadReckoningParameters(dead_reckoning);
+
+    DIS::EntityMarking marking;
+    marking.setCharacterSet(1); // ASCII
+    const char empty_marking[11]{};
+    marking.setCharacters(empty_marking);
+    pdu.setMarking(marking);
+    pdu.setCapabilities(0);
+
+    if (pdu.getMarshalledSize() != 144) return {};
+    DIS::DataStream stream(DIS::BIG);
+    pdu.marshal(stream);
+
+    std::vector<char> packet;
+    packet.reserve(stream.size());
+    for (size_t i = 0; i < stream.size(); ++i)
+        packet.push_back(stream[static_cast<unsigned int>(i)]);
+    return packet;
 }
 
 void publish_entity_state(const RunningProcess& process, const MainConfig& config) {
@@ -63,39 +132,14 @@ void publish_entity_state(const RunningProcess& process, const MainConfig& confi
     const float vy = static_cast<float>(-std::sin(lat) * std::sin(lon) * vn + std::cos(lon) * ve - std::cos(lat) * std::sin(lon) * vd);
     const float vz = static_cast<float>(std::cos(lat) * vn - std::sin(lat) * vd);
 
-    std::vector<unsigned char> pdu;
-    pdu.reserve(144);
-    pdu.insert(pdu.end(), {7, static_cast<unsigned char>(std::clamp(config.exercise_id, 0, 255)), 1, 1});
-    put_u32(pdu, 0);
-    put_u16(pdu, 144);
-    put_u16(pdu, 0);
-    put_u16(pdu, static_cast<uint16_t>(std::clamp(config.dis_site, 0, 65535)));
-    put_u16(pdu, static_cast<uint16_t>(std::clamp(config.dis_application, 0, 65535)));
-    put_u16(pdu, static_cast<uint16_t>(process.sysid));
-    pdu.push_back(1); // force ID
-    pdu.push_back(0); // articulation parameter count
-    pdu.push_back(1); // entity kind: platform
-    pdu.push_back((process.vehicle_type == VehicleType::Boat || process.vehicle_type == VehicleType::Car) ? 3 : 2);
-    put_u16(pdu, 0); // country
-    pdu.insert(pdu.end(), 4, 0); // entity category/subcategory/specific/extra
-    pdu.insert(pdu.end(), 8, 0); // alternative entity type
-    put_float(pdu, vx); put_float(pdu, vy); put_float(pdu, vz);
-    put_double(pdu, x); put_double(pdu, y); put_double(pdu, z);
-    put_float(pdu, static_cast<float>(process.yaw));
-    put_float(pdu, static_cast<float>(process.pitch));
-    put_float(pdu, static_cast<float>(process.roll));
-    put_u32(pdu, 0); // appearance
-    pdu.push_back(0); pdu.insert(pdu.end(), 15, 0); // dead-reckoning parameters
-    for (int i = 0; i < 6; ++i) put_float(pdu, 0); // acceleration and angular velocity
-    pdu.push_back(1); pdu.insert(pdu.end(), 11, 0); // ASCII marking
-    put_u32(pdu, 0); // capabilities
+    const std::vector<char> pdu = serialize_entity_state(process, config, vx, vy, vz, x, y, z);
     if (pdu.size() != 144) return;
 
     sockaddr_in destination{};
     destination.sin_family = AF_INET;
     destination.sin_port = htons(static_cast<u_short>(config.dis_port));
     if (InetPtonA(AF_INET, config.dis_ip.c_str(), &destination.sin_addr) == 1)
-        sendto(process.telemetry_socket, reinterpret_cast<const char*>(pdu.data()), static_cast<int>(pdu.size()), 0,
+        sendto(process.telemetry_socket, pdu.data(), static_cast<int>(pdu.size()), 0,
                reinterpret_cast<sockaddr*>(&destination), sizeof(destination));
 }
 } // namespace

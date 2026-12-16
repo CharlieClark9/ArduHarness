@@ -12,7 +12,7 @@ Parameter files are optional. Choose a `.parm` file to pass it as `--defaults`, 
 
 Source is split by responsibility: `main.cpp` owns the application window and event loop, `config_store.*` reads and writes fleet JSON, `dis_bridge.*` handles MAVLink telemetry and DIS publishing, `vehicle_types.*` contains platform names and defaults, and `app_types.h` defines shared data structures.
 
-Requirements: CMake 3.20+, Visual Studio C++ build tools, and an internet connection on the first configure so CMake can fetch Dear ImGui, GLFW, and nlohmann/json.
+Requirements: CMake 3.20+, Visual Studio C++ build tools, and an internet connection on the first configure so CMake can fetch Dear ImGui, GLFW, nlohmann/json, and Open-DIS C++ (DIS 7).
 
 ```powershell
 cmake -S . -B out/build/x64-Debug
