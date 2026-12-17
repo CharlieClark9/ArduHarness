@@ -519,6 +519,12 @@ void draw_editor_section_heading(const char* title, const char* description) {
     ImGui::Spacing();
 }
 
+void draw_editor_section_heading(const char* title) {
+    ImGui::TextColored(ImVec4(0.42f, 0.72f, 0.92f, 1.0f), "%s", title);
+    ImGui::Separator();
+    ImGui::Spacing();
+}
+
 void draw_platform_actions(Vehicle& vehicle) {
     const bool running = is_running_instance(vehicle.instance);
     const float button_width = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f;
@@ -532,7 +538,7 @@ void draw_platform_actions(Vehicle& vehicle) {
 }
 
 void draw_platform_identity_section(Vehicle& vehicle) {
-    draw_editor_section_heading("PLATFORM", "Name this platform and choose its vehicle type and SITL model.");
+    draw_editor_section_heading("PLATFORM");
     char name[128]{};
     strncpy_s(name, vehicle.name.c_str(), _TRUNCATE);
     ImGui::SetNextItemWidth(-1);
@@ -560,12 +566,12 @@ void draw_platform_identity_section(Vehicle& vehicle) {
 }
 
 void draw_platform_flight_section(const Vehicle& vehicle) {
-    draw_editor_section_heading("FLIGHT CONTROLS", "Choose a flight mode or arm and disarm this platform.");
+    draw_editor_section_heading("FLIGHT CONTROLS");
     draw_platform_flight_controls(vehicle);
 }
 
 void draw_platform_network_section(Vehicle& vehicle) {
-    draw_editor_section_heading("MAVLINK OUTPUT", "Forward this platform's telemetry to a UDP destination.");
+    draw_editor_section_heading("MAVLINK OUTPUT");
     ImGui::Checkbox("Forward MAVLink to UDP", &vehicle.mavlink_forward);
     if (vehicle.mavlink_forward) {
         char mav_ip[64]{};
@@ -579,8 +585,8 @@ void draw_platform_network_section(Vehicle& vehicle) {
 }
 
 void draw_platform_home_section(Vehicle& vehicle) {
-    draw_editor_section_heading("HOME LOCATION", "Set the simulated starting position and heading.");
-    if (ImGui::BeginTable("HomeLocationFields", 2, ImGuiTableFlags_SizingStretchSame)) {
+    draw_editor_section_heading("HOME LOCATION");
+    if (ImGui::BeginTable("HomeLocationFields", 4, ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();
         ImGui::TextUnformatted("Latitude");
         ImGui::SetNextItemWidth(-1);
@@ -589,7 +595,6 @@ void draw_platform_home_section(Vehicle& vehicle) {
         ImGui::TextUnformatted("Longitude");
         ImGui::SetNextItemWidth(-1);
         ImGui::InputDouble("##Longitude", &vehicle.longitude, 0.0, 0.0, "%.6f");
-        ImGui::TableNextRow();
         ImGui::TableNextColumn();
         ImGui::TextUnformatted("Altitude (m)");
         ImGui::SetNextItemWidth(-1);
@@ -603,7 +608,7 @@ void draw_platform_home_section(Vehicle& vehicle) {
 }
 
 void draw_platform_parameters_section(Vehicle& vehicle) {
-    draw_editor_section_heading("PARAMETERS", "Optionally load a parameter file for this platform.");
+    draw_editor_section_heading("PARAMETERS");
     ImGui::TextWrapped("%s", vehicle.param_file.empty()
         ? "No file selected. SITL built-in defaults will be used."
         : vehicle.param_file.c_str());
@@ -708,20 +713,46 @@ void draw_platform_list() {
     for (size_t i = 0; i < vehicles.size(); ++i) {
         ImGui::PushID(static_cast<int>(i));
         const Vehicle& vehicle = vehicles[i];
+        const bool selected = selected_vehicle == static_cast<int>(i);
         const char* name = vehicle.name.empty() ? "Unnamed platform" : vehicle.name.c_str();
-        if (ImGui::Selectable(name, selected_vehicle == static_cast<int>(i),
-            ImGuiSelectableFlags_None, ImVec2(0, 32))) {
+        const ImVec2 card_size(0, 82);
+        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.12f, 0.23f, 0.32f, 0.82f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.11f, 0.19f, 0.27f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.14f, 0.27f, 0.37f, 0.95f));
+        if (ImGui::Selectable("##PlatformRow", selected, ImGuiSelectableFlags_None, card_size)) {
             selected_vehicle = static_cast<int>(i);
         }
-        ImGui::TextDisabled("%s  /  SYSID %d", vehicle_type_name(vehicle.type), vehicle.sysid);
-        if (is_running_instance(vehicle.instance)) {
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
-        } else {
-            ImGui::SameLine();
-            ImGui::TextDisabled("STOPPED");
-        }
-        ImGui::Separator();
+        ImGui::PopStyleColor(3);
+
+        const ImVec2 row_min = ImGui::GetItemRectMin();
+        const ImVec2 row_max = ImGui::GetItemRectMax();
+        ImDrawList* draw_list = ImGui::GetWindowDrawList();
+        const ImU32 border_color = ImGui::GetColorU32(selected
+            ? ImVec4(0.30f, 0.62f, 0.83f, 1.0f)
+            : ImVec4(0.20f, 0.28f, 0.36f, 1.0f));
+        draw_list->AddRect(row_min, row_max, border_color, 6.0f, 0, selected ? 1.5f : 1.0f);
+
+        const float left_padding = 12.0f;
+        const float top_padding = 9.0f;
+        draw_list->AddText(ImVec2(row_min.x + left_padding, row_min.y + top_padding),
+            ImGui::GetColorU32(ImGuiCol_Text), name);
+        const std::string details = std::string(vehicle_type_name(vehicle.type)) + "  /  " + vehicle.model;
+        draw_list->AddText(ImVec2(row_min.x + left_padding, row_min.y + 33.0f),
+            ImGui::GetColorU32(ImGuiCol_TextDisabled), details.c_str());
+        char sysid_text[32]{};
+        sprintf_s(sysid_text, "SYSID %d", vehicle.sysid);
+        draw_list->AddText(ImVec2(row_min.x + left_padding, row_min.y + 57.0f),
+            ImGui::GetColorU32(ImGuiCol_TextDisabled), sysid_text);
+        const bool running = is_running_instance(vehicle.instance);
+        const char* state = running ? "RUNNING" : "STOPPED";
+        const ImVec2 state_size = ImGui::CalcTextSize(state);
+        const ImU32 state_color = ImGui::GetColorU32(running
+            ? ImVec4(0.35f, 0.86f, 0.55f, 1.0f)
+            : ImVec4(0.54f, 0.60f, 0.67f, 1.0f));
+        draw_list->AddText(ImVec2(row_max.x - left_padding - state_size.x, row_min.y + 57.0f),
+            state_color, state);
+
+        ImGui::Dummy(ImVec2(0, 8.0f));
         ImGui::PopID();
     }
     ImGui::EndChild();
