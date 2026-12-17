@@ -45,6 +45,9 @@ HANDLE process_job = nullptr;
 bool scroll_log_to_bottom = true;
 int selected_vehicle = -1;
 
+enum class AppPage { Platforms, Settings, Logs, Mavlink, Controller };
+AppPage selected_page = AppPage::Platforms;
+
 std::wstring widen(const std::string& value) {
     if (value.empty()) return {};
     const int count = MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, nullptr, 0);
@@ -657,9 +660,9 @@ void save_fleet() {
     }
 }
 
-void draw_application_toolbar() {
-    ImGui::BeginChild("ApplicationBar", ImVec2(0, 62), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-    ImGui::SetCursorPosY(11);
+void draw_platform_toolbar() {
+    ImGui::BeginChild("PlatformToolbar", ImVec2(0, 52), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetCursorPosY(8);
     if (ImGui::Button("+  Platform", ImVec2(112, 36))) add_vehicle();
     ImGui::SameLine();
     if (ImGui::Button("Load", ImVec2(70, 36))) load_fleet();
@@ -713,8 +716,7 @@ void draw_vehicle_cards() {
 }
 
 void draw_fleet_workspace(float content_height) {
-    const float left_width = ImGui::GetContentRegionAvail().x * 0.43f;
-    ImGui::BeginChild("FleetWorkspace", ImVec2(left_width, content_height), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("FleetWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders);
     if (selected_vehicle >= static_cast<int>(vehicles.size())) selected_vehicle = -1;
     if (selected_vehicle >= 0) {
         bool remove = false;
@@ -734,9 +736,8 @@ void draw_fleet_workspace(float content_height) {
     ImGui::EndChild();
 }
 
-void draw_environment_settings(float output_height) {
-    ImGui::Text("Settings");
-    ImGui::BeginChild("EnvironmentSettings", ImVec2(0, output_height * 0.52f), ImGuiChildFlags_Borders);
+void draw_settings_page() {
+    ImGui::Text("Simulation environment and network outputs");
     ImGui::TextDisabled("Wind Conditions");
     ImGui::SetNextItemWidth(150);
     ImGui::InputDouble("Wind speed (m/s)", &main_config.wind_speed, 0.5, 2.0, "%.2f");
@@ -772,12 +773,10 @@ void draw_environment_settings(float output_height) {
         main_config.exercise_id = std::clamp(main_config.exercise_id, 0, 255);
         ImGui::TextDisabled("Entity ID matches each platform's MAVLink sysID.");
     }
-    ImGui::EndChild();
 }
 
-void draw_log_panel() {
-    ImGui::Spacing();
-    ImGui::Text("Logs");
+void draw_logs_page() {
+    ImGui::Text("Application output");
     ImGui::SameLine();
     ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 62.0f);
     if (ImGui::SmallButton("Clear")) log_lines.clear();
@@ -790,11 +789,162 @@ void draw_log_panel() {
     ImGui::EndChild();
 }
 
-void draw_output_workspace(float content_height) {
-    ImGui::BeginChild("OutputWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders,
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    draw_environment_settings(ImGui::GetContentRegionAvail().y);
-    draw_log_panel();
+const RunningProcess* find_running_process(int instance) {
+    const auto process = std::find_if(processes.begin(), processes.end(), [instance](const auto& candidate) {
+        return candidate->running && candidate->instance == instance;
+    });
+    return process == processes.end() ? nullptr : process->get();
+}
+
+void draw_mavlink_page() {
+    ImGui::Text("MAVLink telemetry");
+    ImGui::TextDisabled("Forwarding destinations are configured in each platform's editor.");
+    ImGui::Spacing();
+    if (vehicles.empty()) {
+        ImGui::TextDisabled("Add a platform to see its MAVLink status.");
+        return;
+    }
+
+    if (!ImGui::BeginTable("MavlinkStatus", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+        ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)) return;
+    ImGui::TableSetupColumn("Platform");
+    ImGui::TableSetupColumn("Status");
+    ImGui::TableSetupColumn("MAVLink sysID");
+    ImGui::TableSetupColumn("Local UDP");
+    ImGui::TableSetupColumn("Forwarding destination");
+    ImGui::TableSetupColumn("Position");
+    ImGui::TableHeadersRow();
+
+    for (const auto& vehicle : vehicles) {
+        const RunningProcess* process = find_running_process(vehicle.instance);
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted(vehicle.name.empty() ? "Unnamed platform" : vehicle.name.c_str());
+        ImGui::TableSetColumnIndex(1);
+        if (process) ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
+        else ImGui::TextDisabled("STOPPED");
+        ImGui::TableSetColumnIndex(2);
+        ImGui::Text("%d", vehicle.sysid);
+        ImGui::TableSetColumnIndex(3);
+        if (process) ImGui::Text("127.0.0.1:%u", static_cast<unsigned>(process->telemetry_port));
+        else ImGui::TextDisabled("—");
+        ImGui::TableSetColumnIndex(4);
+        if (vehicle.mavlink_forward) ImGui::Text("%s:%d", vehicle.mavlink_ip.c_str(), vehicle.mavlink_port);
+        else ImGui::TextDisabled("Forwarding disabled");
+        ImGui::TableSetColumnIndex(5);
+        if (process && process->has_position)
+            ImGui::Text("%.5f, %.5f", process->latitude, process->longitude);
+        else ImGui::TextDisabled("No position yet");
+    }
+    ImGui::EndTable();
+}
+
+void draw_controller_page() {
+    ImGui::Text("Controller");
+    ImGui::Spacing();
+    ImGui::TextDisabled("Nothing here for now.");
+}
+
+void draw_navigation_icon(AppPage page, ImDrawList* draw_list, ImVec2 top_left, ImU32 color) {
+    const ImVec2 center(top_left.x + 10.0f, top_left.y + 10.0f);
+    switch (page) {
+    case AppPage::Platforms:
+        draw_list->AddRect(ImVec2(center.x - 8, center.y - 7), ImVec2(center.x + 8, center.y + 7), color, 2.0f, 0, 1.5f);
+        draw_list->AddLine(ImVec2(center.x - 5, center.y - 3), ImVec2(center.x + 5, center.y - 3), color, 1.5f);
+        draw_list->AddLine(ImVec2(center.x - 5, center.y + 1), ImVec2(center.x + 2, center.y + 1), color, 1.5f);
+        break;
+    case AppPage::Settings:
+        draw_list->AddCircle(center, 5.0f, color, 12, 1.8f);
+        draw_list->AddCircleFilled(center, 1.6f, color, 8);
+        draw_list->AddLine(ImVec2(center.x, center.y - 9), ImVec2(center.x, center.y - 6), color, 1.5f);
+        draw_list->AddLine(ImVec2(center.x, center.y + 6), ImVec2(center.x, center.y + 9), color, 1.5f);
+        draw_list->AddLine(ImVec2(center.x - 9, center.y), ImVec2(center.x - 6, center.y), color, 1.5f);
+        draw_list->AddLine(ImVec2(center.x + 6, center.y), ImVec2(center.x + 9, center.y), color, 1.5f);
+        break;
+    case AppPage::Logs:
+        for (int line = 0; line < 3; ++line) {
+            const float y = center.y - 5.0f + line * 5.0f;
+            draw_list->AddCircleFilled(ImVec2(center.x - 7.0f, y), 1.0f, color);
+            draw_list->AddLine(ImVec2(center.x - 3.0f, y), ImVec2(center.x + 8.0f, y), color, 1.5f);
+        }
+        break;
+    case AppPage::Mavlink:
+        draw_list->AddCircleFilled(ImVec2(center.x - 6, center.y), 2.2f, color);
+        draw_list->AddCircleFilled(ImVec2(center.x + 6, center.y - 5), 2.2f, color);
+        draw_list->AddCircleFilled(ImVec2(center.x + 6, center.y + 5), 2.2f, color);
+        draw_list->AddLine(ImVec2(center.x - 4, center.y - 1), ImVec2(center.x + 4, center.y - 4), color, 1.5f);
+        draw_list->AddLine(ImVec2(center.x - 4, center.y + 1), ImVec2(center.x + 4, center.y + 4), color, 1.5f);
+        break;
+    case AppPage::Controller:
+        draw_list->AddRect(ImVec2(center.x - 9, center.y - 5), ImVec2(center.x + 9, center.y + 6), color, 4.0f, 0, 1.5f);
+        draw_list->AddLine(ImVec2(center.x - 5, center.y), ImVec2(center.x - 1, center.y), color, 1.5f);
+        draw_list->AddLine(ImVec2(center.x - 3, center.y - 2), ImVec2(center.x - 3, center.y + 2), color, 1.5f);
+        draw_list->AddCircleFilled(ImVec2(center.x + 4, center.y - 1), 1.3f, color);
+        draw_list->AddCircleFilled(ImVec2(center.x + 7, center.y + 2), 1.3f, color);
+        break;
+    }
+}
+
+void draw_navigation_tab(AppPage page, const char* label, float width) {
+    const bool selected = selected_page == page;
+    ImGui::PushID(static_cast<int>(page));
+    const ImVec2 size(width, 42.0f);
+    if (ImGui::InvisibleButton("NavigationTab", size)) selected_page = page;
+    const ImVec2 min = ImGui::GetItemRectMin();
+    const ImVec2 max = ImGui::GetItemRectMax();
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    const bool hovered = ImGui::IsItemHovered();
+    const ImU32 fill = selected ? IM_COL32(35, 76, 101, 255) :
+        hovered ? IM_COL32(31, 49, 64, 255) : IM_COL32(0, 0, 0, 0);
+    const ImU32 text = selected ? IM_COL32(230, 244, 255, 255) : IM_COL32(169, 185, 199, 255);
+    if (fill != IM_COL32(0, 0, 0, 0)) draw_list->AddRectFilled(min, max, fill, 7.0f);
+    draw_navigation_icon(page, draw_list, ImVec2(min.x + 15.0f, min.y + 11.0f), text);
+    draw_list->AddText(ImVec2(min.x + 43.0f, min.y + 13.0f), text, label);
+    if (selected) draw_list->AddRectFilled(ImVec2(min.x + 10.0f, max.y - 2.0f),
+        ImVec2(max.x - 10.0f, max.y), IM_COL32(93, 190, 238, 255), 1.0f);
+    ImGui::PopID();
+}
+
+void draw_navigation_bar() {
+    ImGui::BeginChild("NavigationBar", ImVec2(0, 62), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImGui::SetCursorPosY(10.0f);
+    ImGui::SetCursorPosX(18.0f);
+    ImGui::TextColored(ImVec4(0.55f, 0.78f, 0.94f, 1.0f), "ARDUHARNESS");
+    ImGui::SameLine(0.0f, 28.0f);
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float tab_width = std::max(110.0f, (ImGui::GetContentRegionAvail().x - spacing * 4.0f) / 5.0f);
+    draw_navigation_tab(AppPage::Platforms, "Platform", tab_width);
+    ImGui::SameLine();
+    draw_navigation_tab(AppPage::Settings, "Settings", tab_width);
+    ImGui::SameLine();
+    draw_navigation_tab(AppPage::Logs, "Logs", tab_width);
+    ImGui::SameLine();
+    draw_navigation_tab(AppPage::Mavlink, "MAVLink", tab_width);
+    ImGui::SameLine();
+    draw_navigation_tab(AppPage::Controller, "Controller", tab_width);
+    ImGui::EndChild();
+}
+
+void draw_active_page() {
+    ImGui::BeginChild("ActivePage", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    switch (selected_page) {
+    case AppPage::Platforms:
+        draw_platform_toolbar();
+        draw_fleet_workspace(ImGui::GetContentRegionAvail().y);
+        break;
+    case AppPage::Settings:
+        draw_settings_page();
+        break;
+    case AppPage::Logs:
+        draw_logs_page();
+        break;
+    case AppPage::Mavlink:
+        draw_mavlink_page();
+        break;
+    case AppPage::Controller:
+        draw_controller_page();
+        break;
+    }
     ImGui::EndChild();
 }
 
@@ -806,11 +956,8 @@ void draw_main_window() {
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
         ImGuiWindowFlags_NoNavFocus;
     ImGui::Begin("ArduHarnessRoot", nullptr, root_flags);
-    draw_application_toolbar();
-    const float content_height = ImGui::GetContentRegionAvail().y;
-    draw_fleet_workspace(content_height);
-    ImGui::SameLine();
-    draw_output_workspace(content_height);
+    draw_navigation_bar();
+    draw_active_page();
     ImGui::End();
 }
 
