@@ -313,4 +313,47 @@ bool send_arm_command(RunningProcess& process, bool arm, std::string& error) {
     parameters[0] = arm ? 1.0f : 0.0f;
     return send_command_long(process, 400, parameters, error); // MAV_CMD_COMPONENT_ARM_DISARM
 }
+
+bool send_rc_override(RunningProcess& process, const std::array<uint16_t, 8>& channels, std::string& error) {
+    if (process.telemetry_socket == INVALID_SOCKET || !process.has_sitl_endpoint) {
+        error = "Waiting for MAVLink telemetry from " + process.name + ".";
+        return false;
+    }
+
+    // MAVLink 2 RC_CHANNELS_OVERRIDE (message 70, CRC extra 124).
+    std::array<unsigned char, 18> payload{};
+    for (size_t i = 0; i < channels.size(); ++i) {
+        payload[i * 2] = static_cast<unsigned char>(channels[i] & 0xff);
+        payload[i * 2 + 1] = static_cast<unsigned char>(channels[i] >> 8);
+    }
+    payload[16] = static_cast<unsigned char>(process.sysid);
+    payload[17] = 1; // MAV_COMP_ID_AUTOPILOT1
+
+    std::vector<unsigned char> packet;
+    packet.reserve(30);
+    packet.push_back(0xFD);
+    packet.push_back(static_cast<unsigned char>(payload.size()));
+    packet.push_back(0); // incompatibility flags
+    packet.push_back(0); // compatibility flags
+    packet.push_back(outbound_sequence++);
+    packet.push_back(255); // ground station system ID
+    packet.push_back(190); // ground station component ID
+    packet.push_back(70); packet.push_back(0); packet.push_back(0); // message ID
+    packet.insert(packet.end(), payload.begin(), payload.end());
+    uint16_t crc = 0xffff;
+    for (size_t i = 1; i < packet.size(); ++i) crc = accumulate_crc(packet[i], crc);
+    crc = accumulate_crc(124, crc);
+    append_u16_le(packet, crc);
+
+    const int sent = sendto(process.telemetry_socket, reinterpret_cast<const char*>(packet.data()),
+        static_cast<int>(packet.size()), 0, reinterpret_cast<const sockaddr*>(&process.sitl_endpoint),
+        sizeof(process.sitl_endpoint));
+    if (sent == SOCKET_ERROR || sent != static_cast<int>(packet.size())) {
+        error = "Could not send RC input to " + process.name + " (Winsock " +
+            std::to_string(WSAGetLastError()) + ").";
+        return false;
+    }
+    error.clear();
+    return true;
+}
 } // namespace ArduHarness

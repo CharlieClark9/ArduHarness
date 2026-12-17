@@ -7,6 +7,7 @@
 #include <backends/imgui_impl_glfw.h>
 #include <backends/imgui_impl_opengl3.h>
 #include <imgui.h>
+#include <SDL.h>
 #include "app_types.h"
 #include "config_store.h"
 #include "dis_bridge.h"
@@ -44,6 +45,16 @@ fs::path app_dir;
 HANDLE process_job = nullptr;
 bool scroll_log_to_bottom = true;
 int selected_vehicle = -1;
+int controller_vehicle = -1;
+int controller_device = -1;
+SDL_Joystick* joystick = nullptr;
+std::array<int, 4> controller_axis = {0, 1, 2, 3};
+std::array<bool, 4> controller_invert = {false, true, false, false};
+std::array<float, 16> controller_axis_values{};
+bool controller_enabled = false;
+int rc_control_instance = -1;
+ULONGLONG last_rc_send = 0;
+float controller_deadzone = 0.04f;
 
 enum class AppPage { Platforms, Settings, Logs, Controller };
 AppPage selected_page = AppPage::Platforms;
@@ -859,6 +870,79 @@ RunningProcess* find_running_process(int instance) {
     return process == processes.end() ? nullptr : process->get();
 }
 
+bool supports_direct_control_mode(VehicleType type, uint32_t custom_mode) {
+    if (custom_mode == 1) return type != VehicleType::Plane; // ACRO
+    if (custom_mode == 0) return type == VehicleType::Plane || type == VehicleType::Boat || type == VehicleType::Car; // Manual
+    return false;
+}
+
+float controller_value_for_role(int role, int axis_count) {
+    const int axis = controller_axis[role];
+    if (!joystick || axis < 0 || axis >= axis_count) return 0.0f;
+    float value = controller_axis_values[axis] * (controller_invert[role] ? -1.0f : 1.0f);
+    if (role != 2) {
+        const float magnitude = std::fabs(value);
+        if (magnitude <= controller_deadzone) return 0.0f;
+        value = std::copysign((magnitude - controller_deadzone) / (1.0f - controller_deadzone), value);
+    }
+    return std::clamp(value, -1.0f, 1.0f);
+}
+
+void service_controller() {
+    if (joystick && !SDL_JoystickGetAttached(joystick)) {
+        SDL_JoystickClose(joystick);
+        joystick = nullptr;
+        controller_device = -1;
+        controller_enabled = false;
+    }
+    RunningProcess* process = controller_vehicle >= 0 && controller_vehicle < static_cast<int>(vehicles.size())
+        ? find_running_process(vehicles[controller_vehicle].instance) : nullptr;
+    const bool direct_control = process && process->has_heartbeat &&
+        supports_direct_control_mode(process->vehicle_type, process->mavlink_custom_mode);
+    bool active = controller_enabled && joystick && direct_control;
+    if (controller_enabled && !active) {
+        controller_enabled = false;
+        active = false;
+    }
+
+    if (rc_control_instance >= 0 && (!active || !process || process->instance != rc_control_instance)) {
+        if (process && process->instance != rc_control_instance) {
+            controller_enabled = false;
+            active = false;
+        }
+        if (RunningProcess* previous = find_running_process(rc_control_instance)) {
+            std::array<uint16_t, 8> released{};
+            std::string ignored;
+            ArduHarness::send_rc_override(*previous, released, ignored);
+        }
+        rc_control_instance = -1;
+    }
+    if (!active) return;
+
+    const ULONGLONG now = GetTickCount64();
+    if (now - last_rc_send < 50) return;
+    last_rc_send = now;
+    SDL_JoystickUpdate();
+    const int axis_count = std::min(SDL_JoystickNumAxes(joystick), static_cast<int>(controller_axis_values.size()));
+    for (int axis = 0; axis < axis_count; ++axis)
+        controller_axis_values[axis] = std::clamp(SDL_JoystickGetAxis(joystick, axis) / 32767.0f, -1.0f, 1.0f);
+
+    std::array<uint16_t, 8> channels{};
+    for (int role = 0; role < 4; ++role) {
+        if (controller_axis[role] < 0 || controller_axis[role] >= axis_count) continue;
+        const float value = controller_value_for_role(role, axis_count);
+        channels[role] = static_cast<uint16_t>(std::lround(1500.0f + value * 500.0f));
+    }
+    std::string error;
+    if (ArduHarness::send_rc_override(*process, channels, error)) {
+        rc_control_instance = process->instance;
+    } else {
+        controller_enabled = false;
+        status = error;
+        append_log("ERROR: " + error);
+    }
+}
+
 struct FlightModeOption {
     const char* name;
     uint32_t custom_mode;
@@ -963,9 +1047,133 @@ void draw_platform_flight_controls(const Vehicle& vehicle) {
 }
 
 void draw_controller_page() {
-    ImGui::Text("Controller");
+    ImGui::Text("Manual flight control");
+    ImGui::TextDisabled("Connect a USB controller, throttle, or joystick. RC input is sent over MAVLink while the selected platform reports ACRO.");
+    ImGui::Separator();
+
+    const int device_count = SDL_NumJoysticks();
+    if (joystick && !SDL_JoystickGetAttached(joystick)) {
+        SDL_JoystickClose(joystick);
+        joystick = nullptr;
+        controller_device = -1;
+        controller_enabled = false;
+    }
+    if (controller_device >= device_count) {
+        if (joystick) SDL_JoystickClose(joystick);
+        joystick = nullptr;
+        controller_device = -1;
+        controller_enabled = false;
+    }
+    const char* device_label = joystick ? SDL_JoystickName(joystick) : "Select an input device";
+    ImGui::SetNextItemWidth(320.0f);
+    if (ImGui::BeginCombo("Input device", device_label ? device_label : "Unnamed device")) {
+        if (device_count == 0) ImGui::TextDisabled("No SDL joystick devices detected.");
+        for (int i = 0; i < device_count; ++i) {
+            const char* name = SDL_JoystickNameForIndex(i);
+            char label[256]{};
+            sprintf_s(label, "%d: %s", i + 1, name ? name : "Unnamed device");
+            const bool selected = controller_device == i;
+            if (ImGui::Selectable(label, selected)) {
+                if (joystick) SDL_JoystickClose(joystick);
+                joystick = SDL_JoystickOpen(i);
+                controller_device = joystick ? i : -1;
+                controller_enabled = false;
+                if (!joystick) status = std::string("Could not open input device: ") + SDL_GetError();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (!joystick) ImGui::TextDisabled("Plug in a controller or throttle to see it here.");
+
     ImGui::Spacing();
-    ImGui::TextDisabled("Nothing here for now.");
+    if (controller_vehicle < 0 || controller_vehicle >= static_cast<int>(vehicles.size())) {
+        controller_vehicle = -1;
+        if (!vehicles.empty()) controller_vehicle = 0;
+    }
+    ImGui::SetNextItemWidth(320.0f);
+    const char* platform_label = controller_vehicle >= 0 && controller_vehicle < static_cast<int>(vehicles.size())
+        ? vehicles[controller_vehicle].name.c_str() : "Select a platform";
+    if (ImGui::BeginCombo("Platform", platform_label)) {
+        for (int i = 0; i < static_cast<int>(vehicles.size()); ++i) {
+            char label[256]{};
+            sprintf_s(label, "%s (%s)", vehicles[i].name.c_str(), vehicle_type_name(vehicles[i].type));
+            if (ImGui::Selectable(label, controller_vehicle == i)) {
+                controller_vehicle = i;
+                controller_enabled = false;
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    RunningProcess* process = controller_vehicle >= 0 && controller_vehicle < static_cast<int>(vehicles.size())
+        ? find_running_process(vehicles[controller_vehicle].instance) : nullptr;
+    const bool direct_control = process && process->has_heartbeat &&
+        supports_direct_control_mode(process->vehicle_type, process->mavlink_custom_mode);
+    if (process) {
+        const std::string mode = process->has_heartbeat
+            ? flight_mode_name(process->vehicle_type, process->mavlink_custom_mode) : "Waiting for heartbeat";
+        ImGui::Text("Platform: %s  |  %s  |  %s", process->name.c_str(), mode.c_str(),
+            process->armed ? "ARMED" : "DISARMED");
+        const bool can_send_mode = process->has_sitl_endpoint;
+        ImGui::SetNextItemWidth(230.0f);
+        ImGui::BeginDisabled(!can_send_mode);
+        if (ImGui::BeginCombo("Flight mode", mode.c_str())) {
+            for (const FlightModeOption& option : flight_modes_for(process->vehicle_type)) {
+                const bool selected = process->has_heartbeat && process->mavlink_custom_mode == option.custom_mode;
+                if (ImGui::Selectable(option.name, selected)) request_flight_mode(*process, option);
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    } else {
+        if (controller_vehicle >= 0)
+            ImGui::TextDisabled("Start the selected platform from the Platform page.");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f),
+                "Add a platform. Plane supports Manual; Copter and Helicopter support ACRO; Boat/Car support Manual or ACRO.");
+    }
+
+    ImGui::Spacing();
+    ImGui::Text("Axis mapping");
+    if (joystick) {
+        SDL_JoystickUpdate();
+        const int axis_count = std::min(SDL_JoystickNumAxes(joystick), static_cast<int>(controller_axis_values.size()));
+        for (int axis = 0; axis < axis_count; ++axis)
+            controller_axis_values[axis] = std::clamp(SDL_JoystickGetAxis(joystick, axis) / 32767.0f, -1.0f, 1.0f);
+        const char* names[] = {"Roll", "Pitch", "Throttle", "Yaw"};
+        for (int role = 0; role < 4; ++role) {
+            ImGui::PushID(role);
+            ImGui::SetNextItemWidth(150.0f);
+            char preview[32]{};
+            if (controller_axis[role] < 0) strcpy_s(preview, "Not mapped");
+            else sprintf_s(preview, "Axis %d", controller_axis[role] + 1);
+            if (ImGui::BeginCombo(names[role], preview)) {
+                if (ImGui::Selectable("Not mapped", controller_axis[role] < 0)) controller_axis[role] = -1;
+                for (int axis = 0; axis < axis_count; ++axis) {
+                    char option[32]{}; sprintf_s(option, "Axis %d", axis + 1);
+                    if (ImGui::Selectable(option, controller_axis[role] == axis)) controller_axis[role] = axis;
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Invert", &controller_invert[role]);
+            const float value = controller_axis[role] >= 0 && controller_axis[role] < axis_count
+                ? controller_axis_values[controller_axis[role]] * (controller_invert[role] ? -1.0f : 1.0f) : 0.0f;
+            ImGui::SameLine();
+            ImGui::ProgressBar((value + 1.0f) * 0.5f, ImVec2(100.0f, 0.0f), "");
+            ImGui::PopID();
+        }
+        ImGui::SetNextItemWidth(180.0f);
+        ImGui::SliderFloat("Axis deadzone", &controller_deadzone, 0.0f, 0.25f, "%.2f");
+    }
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(!joystick || !process || !direct_control);
+    if (ImGui::Checkbox("Enable RC control", &controller_enabled)) last_rc_send = 0;
+    ImGui::EndDisabled();
+    if (!direct_control) ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f),
+        "Control is locked until this platform is in Manual or ACRO mode. Plane uses Manual; Copter and Helicopter use ACRO.");
+    else ImGui::TextDisabled("Controls transmit at 20 Hz in Manual or ACRO. Disable RC control before changing platforms or devices.");
 }
 
 void draw_navigation_icon(AppPage page, ImDrawList* draw_list, ImVec2 top_left, ImU32 color) {
@@ -1128,10 +1336,12 @@ GLFWwindow* create_application_window() {
 void render_frame(GLFWwindow* window) {
     glfwPollEvents();
     refresh_processes();
+    SDL_JoystickUpdate();
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
     draw_main_window();
+    service_controller();
 
     ImGui::Render();
     int width = 0, height = 0;
@@ -1144,6 +1354,11 @@ void render_frame(GLFWwindow* window) {
 }
 
 void shutdown_application(GLFWwindow* window) {
+    if (joystick) {
+        SDL_JoystickClose(joystick);
+        joystick = nullptr;
+    }
+    SDL_Quit();
     stop_all();
     for (auto& process : processes) {
         if (process->telemetry_socket != INVALID_SOCKET) {
@@ -1169,6 +1384,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     prepare_application_files();
     WSADATA winsock_data{};
     if (WSAStartup(MAKEWORD(2, 2), &winsock_data) != 0) return 1;
+    SDL_SetMainReady();
+    if (SDL_Init(SDL_INIT_JOYSTICK) != 0)
+        status = std::string("SDL controller input unavailable: ") + SDL_GetError();
 
     GLFWwindow* window = create_application_window();
     if (!window) { WSACleanup(); return 1; }
