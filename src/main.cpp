@@ -512,108 +512,127 @@ bool is_running_instance(int instance) {
 
 void draw_platform_flight_controls(const Vehicle& vehicle);
 
-void edit_vehicle(Vehicle& v, size_t index, bool& remove) {
-    ImGui::PushID(static_cast<int>(index));
-    ImGui::BeginChild("PlatformEditorFields", ImVec2(0, -46), ImGuiChildFlags_None);
-    const bool running = is_running_instance(v.instance);
-    const float button_spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float button_width = (ImGui::GetContentRegionAvail().x - button_spacing * 2.0f) / 3.0f;
+void draw_editor_section_heading(const char* title, const char* description) {
+    ImGui::TextColored(ImVec4(0.42f, 0.72f, 0.92f, 1.0f), "%s", title);
+    ImGui::TextDisabled("%s", description);
+    ImGui::Separator();
+    ImGui::Spacing();
+}
+
+void draw_platform_actions(Vehicle& vehicle) {
+    const bool running = is_running_instance(vehicle.instance);
+    const float button_width = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f;
     ImGui::BeginDisabled(running);
-    if (ImGui::Button("Start", ImVec2(button_width, 34))) start_vehicle(v);
+    if (ImGui::Button("Start platform", ImVec2(button_width, 38))) start_vehicle(vehicle);
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!running);
-    if (ImGui::Button("Stop", ImVec2(button_width, 34))) stop_instance(v.instance);
+    if (ImGui::Button("Stop platform", ImVec2(button_width, 38))) stop_instance(vehicle.instance);
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Load params", ImVec2(button_width, 34))) {
-        constexpr wchar_t filter[] = L"Parameter files (*.parm;*.param;*.txt)\0*.parm;*.param;*.txt\0All files (*.*)\0*.*\0\0";
-        if (auto file = choose_file(false, filter, L"parm")) v.param_file = narrow(file->wstring());
-    }
-    ImGui::Spacing();
+}
 
+void draw_platform_identity_section(Vehicle& vehicle) {
+    draw_editor_section_heading("PLATFORM", "Name this platform and choose its vehicle type and SITL model.");
     char name[128]{};
-    strncpy_s(name, v.name.c_str(), _TRUNCATE);
+    strncpy_s(name, vehicle.name.c_str(), _TRUNCATE);
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputText("Platform name", name, sizeof(name))) v.name = name;
+    if (ImGui::InputText("Platform name", name, sizeof(name))) vehicle.name = name;
 
-    const char* types[] = {
-        "Plane.exe", "Copter.exe", "Helicopter.exe", "Boat.exe", "Rover.exe"
-    };
-
-    int selected_type = static_cast<int>(v.type);
+    const char* types[] = {"Plane.exe", "Copter.exe", "Helicopter.exe", "Boat.exe", "Rover.exe"};
+    int selected_type = static_cast<int>(vehicle.type);
     char model[128]{};
-    strncpy_s(model, v.model.c_str(), _TRUNCATE);
+    strncpy_s(model, vehicle.model.c_str(), _TRUNCATE);
+
+    const float type_width = std::min(230.0f, ImGui::GetContentRegionAvail().x * 0.38f);
+    ImGui::SetNextItemWidth(type_width);
+    if (ImGui::Combo("Vehicle type", &selected_type, types, IM_ARRAYSIZE(types))) {
+        vehicle.type = static_cast<VehicleType>(selected_type);
+        vehicle.model = default_model(vehicle.type);
+        strncpy_s(model, vehicle.model.c_str(), _TRUNCATE);
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputText("SITL model", model, sizeof(model))) vehicle.model = model;
 
     ImGui::SetNextItemWidth(180.0f);
-    if (ImGui::Combo(" ", &selected_type, types, IM_ARRAYSIZE(types))) {
-        v.type = static_cast<VehicleType>(selected_type);
-        v.model = default_model(v.type);
-        strncpy_s(model, v.model.c_str(), _TRUNCATE);
-    }
+    ImGui::InputInt("MAVLink system ID", &vehicle.sysid);
+    vehicle.sysid = std::clamp(vehicle.sysid, 1, 255);
+}
 
-    ImGui::SameLine();
+void draw_platform_flight_section(const Vehicle& vehicle) {
+    draw_editor_section_heading("FLIGHT CONTROLS", "Choose a flight mode or arm and disarm this platform.");
+    draw_platform_flight_controls(vehicle);
+}
 
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputText("SITL model", model, sizeof(model))) {
-        v.model = model;
-    }
-
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("MAV_SYSID:");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(150);
-    ImGui::InputInt("##MAV_SYSID", &v.sysid);
-    v.sysid = std::clamp(v.sysid, 1, 255);
-    ImGui::Spacing();
-    ImGui::Text("FLIGHT CONTROLS");
-    draw_platform_flight_controls(v);
-    ImGui::Spacing();
-    ImGui::Text("MAVLINK NETWORK OUTPUT");
-    ImGui::Checkbox("Forward MAVLink to UDP", &v.mavlink_forward);
-    if (v.mavlink_forward) {
+void draw_platform_network_section(Vehicle& vehicle) {
+    draw_editor_section_heading("MAVLINK OUTPUT", "Forward this platform's telemetry to a UDP destination.");
+    ImGui::Checkbox("Forward MAVLink to UDP", &vehicle.mavlink_forward);
+    if (vehicle.mavlink_forward) {
         char mav_ip[64]{};
-        strncpy_s(mav_ip, v.mavlink_ip.c_str(), _TRUNCATE);
+        strncpy_s(mav_ip, vehicle.mavlink_ip.c_str(), _TRUNCATE);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputText("Destination address", mav_ip, sizeof(mav_ip))) vehicle.mavlink_ip = mav_ip;
         ImGui::SetNextItemWidth(180.0f);
-        if (ImGui::InputText("Destination IPv4", mav_ip, sizeof(mav_ip))) v.mavlink_ip = mav_ip;
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(100.0f);
-        ImGui::InputInt("UDP port", &v.mavlink_port);
-        v.mavlink_port = std::clamp(v.mavlink_port, 1, 65535);
+        ImGui::InputInt("UDP port", &vehicle.mavlink_port);
+        vehicle.mavlink_port = std::clamp(vehicle.mavlink_port, 1, 65535);
     }
-    ImGui::Spacing();
-    ImGui::Text("HOME LOCATION");
-    const float home_label_width = ImGui::CalcTextSize("Lng:").x;
-    const float home_spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float home_input_width = std::max(48.0f,(ImGui::GetContentRegionAvail().x - home_label_width * 4.0f - home_spacing * 7.0f) / 4.0f);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Lat:");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(home_input_width);
-    ImGui::InputDouble("##HomeLatitude", &v.latitude, 0.0, 0.0, "%.6f");
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Lng:");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(home_input_width);
-    ImGui::InputDouble("##HomeLongitude", &v.longitude, 0.0, 0.0, "%.6f");
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Alt:");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(home_input_width);
-    ImGui::InputDouble("##HomeAltitude", &v.altitude, 0.0, 0.0, "%.1f");
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Yaw:");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(home_input_width);
-    ImGui::InputDouble("##HomeYaw", &v.heading, 0.0, 0.0, "%.1f");
+}
 
+void draw_platform_home_section(Vehicle& vehicle) {
+    draw_editor_section_heading("HOME LOCATION", "Set the simulated starting position and heading.");
+    if (ImGui::BeginTable("HomeLocationFields", 2, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted("Latitude");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputDouble("##Latitude", &vehicle.latitude, 0.0, 0.0, "%.6f");
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted("Longitude");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputDouble("##Longitude", &vehicle.longitude, 0.0, 0.0, "%.6f");
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted("Altitude (m)");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputDouble("##Altitude", &vehicle.altitude, 0.0, 0.0, "%.1f");
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted("Heading (degrees)");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputDouble("##Heading", &vehicle.heading, 0.0, 0.0, "%.1f");
+        ImGui::EndTable();
+    }
+}
+
+void draw_platform_parameters_section(Vehicle& vehicle) {
+    draw_editor_section_heading("PARAMETERS", "Optionally load a parameter file for this platform.");
+    ImGui::TextWrapped("%s", vehicle.param_file.empty()
+        ? "No file selected. SITL built-in defaults will be used."
+        : vehicle.param_file.c_str());
+    if (ImGui::Button("Choose parameter file", ImVec2(210, 34))) {
+        constexpr wchar_t filter[] = L"Parameter files (*.parm;*.param;*.txt)\0*.parm;*.param;*.txt\0All files (*.*)\0*.*\0\0";
+        if (auto file = choose_file(false, filter, L"parm")) vehicle.param_file = narrow(file->wstring());
+    }
+    if (!vehicle.param_file.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Use SITL defaults", ImVec2(170, 34))) vehicle.param_file.clear();
+    }
+}
+
+void edit_vehicle(Vehicle& vehicle, size_t index, bool& remove) {
+    ImGui::PushID(static_cast<int>(index));
+    ImGui::BeginChild("PlatformEditorFields", ImVec2(0, -46), ImGuiChildFlags_None);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 10.0f));
+    draw_platform_actions(vehicle);
     ImGui::Spacing();
-    ImGui::Text("PARAMETERS");
-    ImGui::TextWrapped("%s", v.param_file.empty() ? "No file selected — SITL built-in defaults will be used." : v.param_file.c_str());
-    if (!v.param_file.empty() && ImGui::Button("Use SITL defaults", ImVec2(-1, 30))) v.param_file.clear();
+    draw_platform_identity_section(vehicle);
+    ImGui::Spacing();
+    draw_platform_flight_section(vehicle);
+    ImGui::Spacing();
+    draw_platform_network_section(vehicle);
+    ImGui::Spacing();
+    draw_platform_home_section(vehicle);
+    ImGui::Spacing();
+    draw_platform_parameters_section(vehicle);
+    ImGui::PopStyleVar();
     ImGui::EndChild();
 
     ImGui::SetCursorPosX(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 132.0f);
