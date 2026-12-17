@@ -59,9 +59,13 @@ struct RunningProcess {
     unsigned short telemetry_port = 0;
     sockaddr_in sitl_endpoint{};
     bool has_sitl_endpoint = false;
+    bool has_received_telemetry_packet = false;
     uint32_t mavlink_custom_mode = 0;
     unsigned char mavlink_base_mode = 0;
     bool has_heartbeat = false;
+    bool position_stream_request_attempted = false;
+    bool position_stream_requested = false;
+    int position_stream_request_error = 0;
     bool armed = false;
     uint16_t pending_command = 0;
     bool command_pending = false;

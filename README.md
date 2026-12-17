@@ -10,7 +10,7 @@ Parameter files are optional. Choose a `.parm` file to pass it as `--defaults`, 
 
 ## Build
 
-Source is split by responsibility: `main.cpp` owns the application window and event loop, `config_store.*` reads and writes fleet JSON, `dis_bridge.*` handles MAVLink telemetry and DIS publishing, `vehicle_types.*` contains platform names and defaults, and `app_types.h` defines shared data structures.
+Source is split by responsibility: `main.cpp` owns the application window and event loop, `config_store.*` reads and writes fleet JSON, `telemetry_bridge.*` handles MAVLink parsing, forwarding, commands, and DIS publishing, `controller.*` manages RC input, `vehicle_types.*` contains platform names, modes, and defaults, and `app_types.h` defines shared data structures.
 
 Requirements: CMake 3.20+, Visual Studio C++ build tools, and an internet connection on the first configure so CMake can fetch Dear ImGui, GLFW, SDL2, nlohmann/json, and Open-DIS C++ (DIS 7).
 

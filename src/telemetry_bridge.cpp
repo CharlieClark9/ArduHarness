@@ -1,4 +1,4 @@
-#include "dis_bridge.h"
+#include "telemetry_bridge.h"
 
 #include <dis7/EntityStatePdu.h>
 #include <dis7/utils/DataStream.h>
@@ -113,16 +113,41 @@ bool send_command_long(RunningProcess& process, uint16_t command, const std::arr
     return true;
 }
 
-DIS::EntityType make_entity_type(unsigned char domain, unsigned char kind = 1) {
+bool request_global_position_stream(RunningProcess& process) {
+    std::array<float, 7> parameters{};
+    parameters[0] = 33.0f; // GLOBAL_POSITION_INT
+    parameters[1] = 200000.0f; // 5 Hz
+    const std::vector<unsigned char> packet = make_command_long_packet(process, 511, parameters);
+    const int sent = sendto(process.telemetry_socket, reinterpret_cast<const char*>(packet.data()),
+        static_cast<int>(packet.size()), 0, reinterpret_cast<const sockaddr*>(&process.sitl_endpoint),
+        sizeof(process.sitl_endpoint));
+    if (sent == SOCKET_ERROR || sent != static_cast<int>(packet.size())) {
+        process.position_stream_request_error = WSAGetLastError();
+        return false;
+    }
+    return true;
+}
+
+DIS::EntityType make_entity_type(unsigned char domain, unsigned char category = 0, unsigned char kind = 1) {
     DIS::EntityType type;
     type.setEntityKind(kind);
     type.setDomain(domain);
     type.setCountry(0);
-    type.setCategory(0);
+    type.setCategory(category);
     type.setSubcategory(0);
     type.setSpecific(0);
     type.setExtra(0);
     return type;
+}
+
+uint32_t current_dis_timestamp() {
+    FILETIME file_time{};
+    GetSystemTimeAsFileTime(&file_time);
+    const uint64_t ticks = (static_cast<uint64_t>(file_time.dwHighDateTime) << 32) | file_time.dwLowDateTime;
+    constexpr uint64_t ticks_per_hour = 3600ULL * 10'000'000ULL;
+    const uint64_t ticks_this_hour = ticks % ticks_per_hour;
+    const uint64_t dis_ticks = ticks_this_hour * 0x7fffffffULL / ticks_per_hour;
+    return static_cast<uint32_t>((dis_ticks << 1) | 1ULL); // Absolute time flag.
 }
 
 std::vector<char> serialize_entity_state(const RunningProcess& process, const MainConfig& config,
@@ -133,7 +158,7 @@ std::vector<char> serialize_entity_state(const RunningProcess& process, const Ma
     pdu.setExerciseID(static_cast<unsigned char>(std::clamp(config.exercise_id, 0, 255)));
     pdu.setPduType(1); // Entity State
     pdu.setProtocolFamily(1); // Entity Information
-    pdu.setTimestamp(0);
+    pdu.setTimestamp(current_dis_timestamp());
     pdu.setLength(144);
     pdu.setPduStatus(0);
     pdu.setPadding(0);
@@ -147,9 +172,11 @@ std::vector<char> serialize_entity_state(const RunningProcess& process, const Ma
     pdu.setEntityID(entity_id);
 
     pdu.setForceId(1);
-    pdu.setEntityType(make_entity_type(
-        (process.vehicle_type == VehicleType::Boat || process.vehicle_type == VehicleType::Car) ? 3 : 2));
-    pdu.setAlternativeEntityType(make_entity_type(0, 0));
+    const bool surface_vehicle = process.vehicle_type == VehicleType::Boat || process.vehicle_type == VehicleType::Car;
+    const unsigned char domain = surface_vehicle ? 3 : 2;
+    const unsigned char category = process.vehicle_type == VehicleType::Copter ? 50 : 0; // Unmanned Air Vehicle
+    pdu.setEntityType(make_entity_type(domain, category));
+    pdu.setAlternativeEntityType(make_entity_type(0, 0, 0));
 
     DIS::Vector3Float velocity;
     velocity.setX(vx);
@@ -277,13 +304,17 @@ void handle_mavlink(RunningProcess& process, const unsigned char* data, size_t l
             process.mavlink_base_mode = payload[6];
             process.armed = (process.mavlink_base_mode & 0x80) != 0;
             process.has_heartbeat = true;
-        } else if (message_id == 33 && payload_length >= 28) { // GLOBAL_POSITION_INT
+            if (!process.position_stream_request_attempted) {
+                process.position_stream_request_attempted = true;
+                process.position_stream_requested = request_global_position_stream(process);
+            }
+        } else if (message_id == 33 && payload_length >= 16) { // GLOBAL_POSITION_INT
             process.latitude = read_i32(payload + 4) * 1.0e-7;
             process.longitude = read_i32(payload + 8) * 1.0e-7;
             process.altitude = read_i32(payload + 12) * 0.001;
-            process.north = read_i16(payload + 20) * 0.01;
-            process.east = read_i16(payload + 22) * 0.01;
-            process.down = read_i16(payload + 24) * 0.01;
+            process.north = payload_length >= 22 ? read_i16(payload + 20) * 0.01 : 0.0;
+            process.east = payload_length >= 24 ? read_i16(payload + 22) * 0.01 : 0.0;
+            process.down = payload_length >= 26 ? read_i16(payload + 24) * 0.01 : 0.0;
             process.has_position = true;
             publish_entity_state(process, config);
         } else if (message_id == 30 && payload_length >= 16) { // ATTITUDE

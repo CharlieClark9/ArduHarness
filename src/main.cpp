@@ -10,7 +10,8 @@
 #include <SDL.h>
 #include "app_types.h"
 #include "config_store.h"
-#include "dis_bridge.h"
+#include "controller.h"
+#include "telemetry_bridge.h"
 #include "vehicle_types.h"
 #include <Windows.h>
 #include <commdlg.h>
@@ -45,16 +46,7 @@ fs::path app_dir;
 HANDLE process_job = nullptr;
 bool scroll_log_to_bottom = true;
 int selected_vehicle = -1;
-int controller_vehicle = -1;
-int controller_device = -1;
-SDL_Joystick* joystick = nullptr;
-std::array<int, 4> controller_axis = {0, 1, 2, 3};
-std::array<bool, 4> controller_invert = {false, true, false, false};
-std::array<float, 16> controller_axis_values{};
-bool controller_enabled = false;
-int rc_control_instance = -1;
-ULONGLONG last_rc_send = 0;
-float controller_deadzone = 0.04f;
+ControllerState controller;
 
 enum class AppPage { Platforms, Settings, Logs, Controller };
 AppPage selected_page = AppPage::Platforms;
@@ -186,23 +178,8 @@ std::string home_argument(const Vehicle& vehicle) {
 }
 
 bool valid_ipv4(const std::string& ip) {
-    int parts = 0;
-    size_t start = 0;
-    while (start < ip.size()) {
-        const size_t end = ip.find('.', start);
-        const size_t stop = end == std::string::npos ? ip.size() : end;
-        if (stop == start || stop - start > 3) return false;
-        int value = 0;
-        for (size_t i = start; i < stop; ++i) {
-            if (ip[i] < '0' || ip[i] > '9') return false;
-            value = value * 10 + (ip[i] - '0');
-        }
-        if (value > 255) return false;
-        ++parts;
-        if (end == std::string::npos) { start = ip.size(); break; }
-        start = end + 1;
-    }
-    return parts == 4 && !ip.empty() && ip.back() != '.';
+    in_addr address{};
+    return InetPtonA(AF_INET, ip.c_str(), &address) == 1;
 }
 
 std::optional<std::string> validate_vehicle(const Vehicle& vehicle) {
@@ -387,6 +364,8 @@ bool start_vehicle(const Vehicle& vehicle) {
     process->err = {err_read, {}, "stderr"};
     append_log("[" + vehicle.name + "] started " + narrow(exe.filename().wstring()) +
                " (MAVLink sysID " + std::to_string(vehicle.sysid) + ")");
+    append_log("[" + vehicle.name + "][UDP] listening for SITL MAVLink on 127.0.0.1:" +
+               std::to_string(local_port));
     status = "Started " + vehicle.name + " (MAVLink sysID " + std::to_string(vehicle.sysid) + ").";
     processes.push_back(std::move(process));
     return true;
@@ -399,8 +378,8 @@ void close_telemetry_socket(RunningProcess& process) {
     process.has_sitl_endpoint = false;
 }
 
-void stop_process(RunningProcess& process) {
-    if (!process.running) return;
+bool stop_process(RunningProcess& process) {
+    if (!process.running) return true;
     if (WaitForSingleObject(process.process, 0) != WAIT_OBJECT_0) {
         TerminateProcess(process.process, 1);
         DWORD wait_result = WaitForSingleObject(process.process, 3000);
@@ -411,7 +390,7 @@ void stop_process(RunningProcess& process) {
         if (wait_result != WAIT_OBJECT_0) {
             status = "Windows did not confirm shutdown of " + process.name + ".";
             append_log("ERROR: " + status);
-            return;
+            return false;
         }
     }
     process.running = false;
@@ -419,21 +398,33 @@ void stop_process(RunningProcess& process) {
     read_pipe(process, process.out, true);
     read_pipe(process, process.err, true);
     append_log("[" + process.name + "] stopped");
+    return true;
 }
 
-void stop_instance(int instance) {
+bool stop_instance(int instance) {
+    bool stopped = true;
     for (auto& process : processes)
-        if (process->running && process->instance == instance) stop_process(*process);
+        if (process->running && process->instance == instance)
+            stopped = stop_process(*process) && stopped;
+    return stopped;
 }
 
-void stop_all() {
-    size_t count = 0;
+bool stop_all() {
+    size_t stopped = 0;
+    size_t failed = 0;
     for (auto& process : processes) {
         if (!process->running) continue;
-        stop_process(*process);
-        ++count;
+        if (stop_process(*process)) ++stopped;
+        else ++failed;
     }
-    status = count ? "Stopped " + std::to_string(count) + " SITL process(es)." : "No SITL processes are running.";
+    if (failed) {
+        status = "Could not stop " + std::to_string(failed) + " SITL process(es); " +
+            std::to_string(stopped) + " stopped.";
+    } else {
+        status = stopped ? "Stopped " + std::to_string(stopped) + " SITL process(es)."
+                          : "No SITL processes are running.";
+    }
+    return failed == 0;
 }
 
 void poll_telemetry(RunningProcess& process) {
@@ -451,7 +442,29 @@ void poll_telemetry(RunningProcess& process) {
             break;
         }
         if (received == 0) break;
+        if (!process.has_received_telemetry_packet) {
+            process.has_received_telemetry_packet = true;
+            char sender_address[INET_ADDRSTRLEN]{};
+            InetNtopA(AF_INET, &sender.sin_addr, sender_address, sizeof(sender_address));
+            append_log("[" + process.name + "][UDP] first datagram from " + sender_address + ":" +
+                std::to_string(ntohs(sender.sin_port)) + " (" + std::to_string(received) + " bytes)");
+        }
+        const bool had_heartbeat = process.has_heartbeat;
+        const bool had_position = process.has_position;
+        const bool had_position_stream_request = process.position_stream_request_attempted;
         ArduHarness::handle_mavlink(process, packet.data(), static_cast<size_t>(received), sender, main_config);
+        if (!had_heartbeat && process.has_heartbeat)
+            append_log("[" + process.name + "][MAVLink] heartbeat decoded (sysID " +
+                std::to_string(process.sysid) + ")");
+        if (!had_position_stream_request && process.position_stream_request_attempted) {
+            if (process.position_stream_requested)
+                append_log("[" + process.name + "][MAVLink] requested GLOBAL_POSITION_INT at 5 Hz");
+            else
+                append_log("[" + process.name + "][MAVLink] position stream request failed (Winsock " +
+                    std::to_string(process.position_stream_request_error) + ")");
+        }
+        if (!had_position && process.has_position)
+            append_log("[" + process.name + "][MAVLink] global position decoded");
     }
 }
 
@@ -492,6 +505,10 @@ int next_sysid() {
 }
 
 bool start_all() {
+    if (vehicles.empty()) {
+        status = "Add a platform before starting the fleet.";
+        return false;
+    }
     for (size_t i = 0; i < vehicles.size(); ++i) {
         if (const auto error = validate_vehicle(vehicles[i])) {
             status = *error;
@@ -511,8 +528,19 @@ bool start_all() {
             }
         }
     }
-    for (const auto& vehicle : vehicles) start_vehicle(vehicle);
-    return true;
+    bool all_started = true;
+    size_t started = 0;
+    for (const auto& vehicle : vehicles) {
+        if (start_vehicle(vehicle)) ++started;
+        else all_started = false;
+    }
+    if (all_started) {
+        status = "Started all " + std::to_string(started) + " platform(s).";
+    } else {
+        status = "Started " + std::to_string(started) + " of " +
+            std::to_string(vehicles.size()) + " platform(s); see the log for errors.";
+    }
+    return all_started;
 }
 
 bool is_running_instance(int instance) {
@@ -639,15 +667,19 @@ void edit_vehicle(Vehicle& vehicle, size_t index, bool& remove) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 10.0f));
     draw_platform_actions(vehicle);
     ImGui::Spacing();
+    ImGui::BeginDisabled(is_running_instance(vehicle.instance));
     draw_platform_identity_section(vehicle);
     ImGui::Spacing();
+    ImGui::EndDisabled();
     draw_platform_flight_section(vehicle);
     ImGui::Spacing();
+    ImGui::BeginDisabled(is_running_instance(vehicle.instance));
     draw_platform_network_section(vehicle);
     ImGui::Spacing();
     draw_platform_home_section(vehicle);
     ImGui::Spacing();
     draw_platform_parameters_section(vehicle);
+    ImGui::EndDisabled();
     ImGui::PopStyleVar();
     ImGui::EndChild();
 
@@ -670,9 +702,12 @@ void load_fleet() {
     const auto file = choose_file(false, filter, L"json");
     if (!file) return;
 
-    stop_all();
+    if (!stop_all()) return;
     std::string error;
     if (ConfigStore::load(*file, main_config, vehicles, error)) {
+        controller.enabled = false;
+        controller.vehicle = -1;
+        controller.rc_control_instance = -1;
         status = "Loaded fleet from " + narrow(file->wstring());
         append_log(status);
         selected_vehicle = vehicles.empty() ? -1 : 0;
@@ -797,10 +832,15 @@ void draw_fleet_workspace(float content_height) {
         edit_vehicle(vehicles[index], index, remove);
         ImGui::EndChild();
         if (remove) {
-            stop_instance(vehicles[index].instance);
-            vehicles.erase(vehicles.begin() + selected_vehicle);
-            if (vehicles.empty()) selected_vehicle = -1;
-            else selected_vehicle = std::min(selected_vehicle, static_cast<int>(vehicles.size()) - 1);
+            if (stop_instance(vehicles[index].instance)) {
+                vehicles.erase(vehicles.begin() + selected_vehicle);
+                if (controller.vehicle == selected_vehicle) controller.vehicle = -1;
+                else if (controller.vehicle > selected_vehicle) --controller.vehicle;
+                if (vehicles.empty()) selected_vehicle = -1;
+                else selected_vehicle = std::min(selected_vehicle, static_cast<int>(vehicles.size()) - 1);
+            } else {
+                remove = false;
+            }
         }
     } else {
         ImGui::Text("No platforms yet");
@@ -870,108 +910,6 @@ RunningProcess* find_running_process(int instance) {
     return process == processes.end() ? nullptr : process->get();
 }
 
-bool supports_direct_control_mode(VehicleType type, uint32_t custom_mode) {
-    if (custom_mode == 1) return type != VehicleType::Plane; // ACRO
-    if (custom_mode == 0) return type == VehicleType::Plane || type == VehicleType::Boat || type == VehicleType::Car; // Manual
-    return false;
-}
-
-float controller_value_for_role(int role, int axis_count) {
-    const int axis = controller_axis[role];
-    if (!joystick || axis < 0 || axis >= axis_count) return 0.0f;
-    float value = controller_axis_values[axis] * (controller_invert[role] ? -1.0f : 1.0f);
-    if (role != 2) {
-        const float magnitude = std::fabs(value);
-        if (magnitude <= controller_deadzone) return 0.0f;
-        value = std::copysign((magnitude - controller_deadzone) / (1.0f - controller_deadzone), value);
-    }
-    return std::clamp(value, -1.0f, 1.0f);
-}
-
-void service_controller() {
-    if (joystick && !SDL_JoystickGetAttached(joystick)) {
-        SDL_JoystickClose(joystick);
-        joystick = nullptr;
-        controller_device = -1;
-        controller_enabled = false;
-    }
-    RunningProcess* process = controller_vehicle >= 0 && controller_vehicle < static_cast<int>(vehicles.size())
-        ? find_running_process(vehicles[controller_vehicle].instance) : nullptr;
-    const bool direct_control = process && process->has_heartbeat &&
-        supports_direct_control_mode(process->vehicle_type, process->mavlink_custom_mode);
-    bool active = controller_enabled && joystick && direct_control;
-    if (controller_enabled && !active) {
-        controller_enabled = false;
-        active = false;
-    }
-
-    if (rc_control_instance >= 0 && (!active || !process || process->instance != rc_control_instance)) {
-        if (process && process->instance != rc_control_instance) {
-            controller_enabled = false;
-            active = false;
-        }
-        if (RunningProcess* previous = find_running_process(rc_control_instance)) {
-            std::array<uint16_t, 8> released{};
-            std::string ignored;
-            ArduHarness::send_rc_override(*previous, released, ignored);
-        }
-        rc_control_instance = -1;
-    }
-    if (!active) return;
-
-    const ULONGLONG now = GetTickCount64();
-    if (now - last_rc_send < 50) return;
-    last_rc_send = now;
-    SDL_JoystickUpdate();
-    const int axis_count = std::min(SDL_JoystickNumAxes(joystick), static_cast<int>(controller_axis_values.size()));
-    for (int axis = 0; axis < axis_count; ++axis)
-        controller_axis_values[axis] = std::clamp(SDL_JoystickGetAxis(joystick, axis) / 32767.0f, -1.0f, 1.0f);
-
-    std::array<uint16_t, 8> channels{};
-    for (int role = 0; role < 4; ++role) {
-        if (controller_axis[role] < 0 || controller_axis[role] >= axis_count) continue;
-        const float value = controller_value_for_role(role, axis_count);
-        channels[role] = static_cast<uint16_t>(std::lround(1500.0f + value * 500.0f));
-    }
-    std::string error;
-    if (ArduHarness::send_rc_override(*process, channels, error)) {
-        rc_control_instance = process->instance;
-    } else {
-        controller_enabled = false;
-        status = error;
-        append_log("ERROR: " + error);
-    }
-}
-
-struct FlightModeOption {
-    const char* name;
-    uint32_t custom_mode;
-};
-
-std::vector<FlightModeOption> flight_modes_for(VehicleType type) {
-    switch (type) {
-    case VehicleType::Plane:
-        return {{"Manual", 0}, {"Circle", 1}, {"Stabilize", 2}, {"FBWA", 5}, {"FBWB", 6},
-            {"Cruise", 7}, {"Auto", 10}, {"RTL", 11}, {"Loiter", 12}, {"Takeoff", 13}, {"Guided", 15}};
-    case VehicleType::Boat:
-    case VehicleType::Car:
-        return {{"Manual", 0}, {"Acro", 1}, {"Steering", 3}, {"Hold", 4}, {"Loiter", 5},
-            {"Auto", 10}, {"RTL", 11}, {"Smart RTL", 12}, {"Guided", 15}};
-    case VehicleType::Copter:
-    case VehicleType::Helicopter:
-        return {{"Stabilize", 0}, {"Acro", 1}, {"Alt Hold", 2}, {"Auto", 3}, {"Guided", 4},
-            {"Loiter", 5}, {"RTL", 6}, {"Circle", 7}, {"Land", 9}, {"PosHold", 16},
-            {"Brake", 17}, {"Smart RTL", 21}};
-    }
-    return {};
-}
-
-std::string flight_mode_name(VehicleType type, uint32_t custom_mode) {
-    for (const FlightModeOption& mode : flight_modes_for(type))
-        if (mode.custom_mode == custom_mode) return mode.name;
-    return "Mode " + std::to_string(custom_mode);
-}
-
 const char* command_result_name(uint8_t result) {
     switch (result) {
     case 0: return "Accepted";
@@ -1018,9 +956,9 @@ void draw_platform_flight_controls(const Vehicle& vehicle) {
     }
 
     const bool can_send = process->has_sitl_endpoint;
-    const auto modes = flight_modes_for(vehicle.type);
+    const auto modes = vehicle_flight_modes(vehicle.type);
     const std::string current_mode = process->has_heartbeat
-        ? flight_mode_name(vehicle.type, process->mavlink_custom_mode) : "Choose flight mode";
+        ? vehicle_flight_mode_name(vehicle.type, process->mavlink_custom_mode) : "Choose flight mode";
     if (process->has_heartbeat) {
         ImGui::TextDisabled("%s%s", current_mode.c_str(), process->armed ? "  /  ARMED" : "  /  DISARMED");
     } else {
@@ -1052,19 +990,19 @@ void draw_controller_page() {
     ImGui::Separator();
 
     const int device_count = SDL_NumJoysticks();
-    if (joystick && !SDL_JoystickGetAttached(joystick)) {
-        SDL_JoystickClose(joystick);
-        joystick = nullptr;
-        controller_device = -1;
-        controller_enabled = false;
+    if (controller.joystick && !SDL_JoystickGetAttached(controller.joystick)) {
+        SDL_JoystickClose(controller.joystick);
+        controller.joystick = nullptr;
+        controller.device = -1;
+        controller.enabled = false;
     }
-    if (controller_device >= device_count) {
-        if (joystick) SDL_JoystickClose(joystick);
-        joystick = nullptr;
-        controller_device = -1;
-        controller_enabled = false;
+    if (controller.device >= device_count) {
+        if (controller.joystick) SDL_JoystickClose(controller.joystick);
+        controller.joystick = nullptr;
+        controller.device = -1;
+        controller.enabled = false;
     }
-    const char* device_label = joystick ? SDL_JoystickName(joystick) : "Select an input device";
+    const char* device_label = controller.joystick ? SDL_JoystickName(controller.joystick) : "Select an input device";
     ImGui::SetNextItemWidth(320.0f);
     if (ImGui::BeginCombo("Input device", device_label ? device_label : "Unnamed device")) {
         if (device_count == 0) ImGui::TextDisabled("No SDL joystick devices detected.");
@@ -1072,53 +1010,53 @@ void draw_controller_page() {
             const char* name = SDL_JoystickNameForIndex(i);
             char label[256]{};
             sprintf_s(label, "%d: %s", i + 1, name ? name : "Unnamed device");
-            const bool selected = controller_device == i;
+            const bool selected = controller.device == i;
             if (ImGui::Selectable(label, selected)) {
-                if (joystick) SDL_JoystickClose(joystick);
-                joystick = SDL_JoystickOpen(i);
-                controller_device = joystick ? i : -1;
-                controller_enabled = false;
-                if (!joystick) status = std::string("Could not open input device: ") + SDL_GetError();
+                if (controller.joystick) SDL_JoystickClose(controller.joystick);
+                controller.joystick = SDL_JoystickOpen(i);
+                controller.device = controller.joystick ? i : -1;
+                controller.enabled = false;
+                if (!controller.joystick) status = std::string("Could not open input device: ") + SDL_GetError();
             }
         }
         ImGui::EndCombo();
     }
-    if (!joystick) ImGui::TextDisabled("Plug in a controller or throttle to see it here.");
+    if (!controller.joystick) ImGui::TextDisabled("Plug in a controller or throttle to see it here.");
 
     ImGui::Spacing();
-    if (controller_vehicle < 0 || controller_vehicle >= static_cast<int>(vehicles.size())) {
-        controller_vehicle = -1;
-        if (!vehicles.empty()) controller_vehicle = 0;
+    if (controller.vehicle < 0 || controller.vehicle >= static_cast<int>(vehicles.size())) {
+        controller.vehicle = -1;
+        if (!vehicles.empty()) controller.vehicle = 0;
     }
     ImGui::SetNextItemWidth(320.0f);
-    const char* platform_label = controller_vehicle >= 0 && controller_vehicle < static_cast<int>(vehicles.size())
-        ? vehicles[controller_vehicle].name.c_str() : "Select a platform";
+    const char* platform_label = controller.vehicle >= 0 && controller.vehicle < static_cast<int>(vehicles.size())
+        ? vehicles[controller.vehicle].name.c_str() : "Select a platform";
     if (ImGui::BeginCombo("Platform", platform_label)) {
         for (int i = 0; i < static_cast<int>(vehicles.size()); ++i) {
             char label[256]{};
             sprintf_s(label, "%s (%s)", vehicles[i].name.c_str(), vehicle_type_name(vehicles[i].type));
-            if (ImGui::Selectable(label, controller_vehicle == i)) {
-                controller_vehicle = i;
-                controller_enabled = false;
+            if (ImGui::Selectable(label, controller.vehicle == i)) {
+                controller.vehicle = i;
+                controller.enabled = false;
             }
         }
         ImGui::EndCombo();
     }
 
-    RunningProcess* process = controller_vehicle >= 0 && controller_vehicle < static_cast<int>(vehicles.size())
-        ? find_running_process(vehicles[controller_vehicle].instance) : nullptr;
+    RunningProcess* process = controller.vehicle >= 0 && controller.vehicle < static_cast<int>(vehicles.size())
+        ? find_running_process(vehicles[controller.vehicle].instance) : nullptr;
     const bool direct_control = process && process->has_heartbeat &&
         supports_direct_control_mode(process->vehicle_type, process->mavlink_custom_mode);
     if (process) {
         const std::string mode = process->has_heartbeat
-            ? flight_mode_name(process->vehicle_type, process->mavlink_custom_mode) : "Waiting for heartbeat";
+            ? vehicle_flight_mode_name(process->vehicle_type, process->mavlink_custom_mode) : "Waiting for heartbeat";
         ImGui::Text("Platform: %s  |  %s  |  %s", process->name.c_str(), mode.c_str(),
             process->armed ? "ARMED" : "DISARMED");
         const bool can_send_mode = process->has_sitl_endpoint;
         ImGui::SetNextItemWidth(230.0f);
         ImGui::BeginDisabled(!can_send_mode);
         if (ImGui::BeginCombo("Flight mode", mode.c_str())) {
-            for (const FlightModeOption& option : flight_modes_for(process->vehicle_type)) {
+            for (const FlightModeOption& option : vehicle_flight_modes(process->vehicle_type)) {
                 const bool selected = process->has_heartbeat && process->mavlink_custom_mode == option.custom_mode;
                 if (ImGui::Selectable(option.name, selected)) request_flight_mode(*process, option);
             }
@@ -1126,7 +1064,7 @@ void draw_controller_page() {
         }
         ImGui::EndDisabled();
     } else {
-        if (controller_vehicle >= 0)
+        if (controller.vehicle >= 0)
             ImGui::TextDisabled("Start the selected platform from the Platform page.");
         else
             ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f),
@@ -1135,41 +1073,41 @@ void draw_controller_page() {
 
     ImGui::Spacing();
     ImGui::Text("Axis mapping");
-    if (joystick) {
+    if (controller.joystick) {
         SDL_JoystickUpdate();
-        const int axis_count = std::min(SDL_JoystickNumAxes(joystick), static_cast<int>(controller_axis_values.size()));
+        const int axis_count = std::min(SDL_JoystickNumAxes(controller.joystick), static_cast<int>(controller.axis_values.size()));
         for (int axis = 0; axis < axis_count; ++axis)
-            controller_axis_values[axis] = std::clamp(SDL_JoystickGetAxis(joystick, axis) / 32767.0f, -1.0f, 1.0f);
+            controller.axis_values[axis] = std::clamp(SDL_JoystickGetAxis(controller.joystick, axis) / 32767.0f, -1.0f, 1.0f);
         const char* names[] = {"Roll", "Pitch", "Throttle", "Yaw"};
         for (int role = 0; role < 4; ++role) {
             ImGui::PushID(role);
             ImGui::SetNextItemWidth(150.0f);
             char preview[32]{};
-            if (controller_axis[role] < 0) strcpy_s(preview, "Not mapped");
-            else sprintf_s(preview, "Axis %d", controller_axis[role] + 1);
+            if (controller.axes[role] < 0) strcpy_s(preview, "Not mapped");
+            else sprintf_s(preview, "Axis %d", controller.axes[role] + 1);
             if (ImGui::BeginCombo(names[role], preview)) {
-                if (ImGui::Selectable("Not mapped", controller_axis[role] < 0)) controller_axis[role] = -1;
+                if (ImGui::Selectable("Not mapped", controller.axes[role] < 0)) controller.axes[role] = -1;
                 for (int axis = 0; axis < axis_count; ++axis) {
                     char option[32]{}; sprintf_s(option, "Axis %d", axis + 1);
-                    if (ImGui::Selectable(option, controller_axis[role] == axis)) controller_axis[role] = axis;
+                    if (ImGui::Selectable(option, controller.axes[role] == axis)) controller.axes[role] = axis;
                 }
                 ImGui::EndCombo();
             }
             ImGui::SameLine();
-            ImGui::Checkbox("Invert", &controller_invert[role]);
-            const float value = controller_axis[role] >= 0 && controller_axis[role] < axis_count
-                ? controller_axis_values[controller_axis[role]] * (controller_invert[role] ? -1.0f : 1.0f) : 0.0f;
+            ImGui::Checkbox("Invert", &controller.invert[role]);
+            const float value = controller.axes[role] >= 0 && controller.axes[role] < axis_count
+                ? controller.axis_values[controller.axes[role]] * (controller.invert[role] ? -1.0f : 1.0f) : 0.0f;
             ImGui::SameLine();
             ImGui::ProgressBar((value + 1.0f) * 0.5f, ImVec2(100.0f, 0.0f), "");
             ImGui::PopID();
         }
         ImGui::SetNextItemWidth(180.0f);
-        ImGui::SliderFloat("Axis deadzone", &controller_deadzone, 0.0f, 0.25f, "%.2f");
+        ImGui::SliderFloat("Axis deadzone", &controller.deadzone, 0.0f, 0.25f, "%.2f");
     }
 
     ImGui::Spacing();
-    ImGui::BeginDisabled(!joystick || !process || !direct_control);
-    if (ImGui::Checkbox("Enable RC control", &controller_enabled)) last_rc_send = 0;
+    ImGui::BeginDisabled(!controller.joystick || !process || !direct_control);
+    if (ImGui::Checkbox("Enable RC control", &controller.enabled)) controller.last_rc_send = 0;
     ImGui::EndDisabled();
     if (!direct_control) ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.35f, 1.0f),
         "Control is locked until this platform is in Manual or ACRO mode. Plane uses Manual; Copter and Helicopter use ACRO.");
@@ -1341,7 +1279,10 @@ void render_frame(GLFWwindow* window) {
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
     draw_main_window();
-    service_controller();
+    if (const auto error = service_controller(controller, vehicles, processes)) {
+        status = *error;
+        append_log("ERROR: " + *error);
+    }
 
     ImGui::Render();
     int width = 0, height = 0;
@@ -1354,9 +1295,9 @@ void render_frame(GLFWwindow* window) {
 }
 
 void shutdown_application(GLFWwindow* window) {
-    if (joystick) {
-        SDL_JoystickClose(joystick);
-        joystick = nullptr;
+    if (controller.joystick) {
+        SDL_JoystickClose(controller.joystick);
+        controller.joystick = nullptr;
     }
     SDL_Quit();
     stop_all();

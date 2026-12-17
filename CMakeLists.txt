@@ -57,10 +57,12 @@ target_link_libraries(imgui PUBLIC glfw)
 add_executable(ArduHarness WIN32
     src/main.cpp
     src/app_types.h
+    src/controller.cpp
+    src/controller.h
     src/config_store.cpp
     src/config_store.h
-    src/dis_bridge.cpp
-    src/dis_bridge.h
+    src/telemetry_bridge.cpp
+    src/telemetry_bridge.h
     src/vehicle_types.cpp
     src/vehicle_types.h
 )
