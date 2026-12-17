@@ -13,6 +13,8 @@
 
 namespace ArduHarness {
 namespace {
+uint8_t outbound_sequence = 0;
+
 float read_float(const unsigned char* p) {
     const uint32_t bits = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
@@ -27,6 +29,88 @@ int32_t read_i32(const unsigned char* p) {
 }
 int16_t read_i16(const unsigned char* p) {
     return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+uint16_t read_u16(const unsigned char* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+uint32_t read_u32(const unsigned char* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+        (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint16_t accumulate_crc(uint8_t byte, uint16_t crc) {
+    uint8_t tmp = byte ^ static_cast<uint8_t>(crc & 0xff);
+    tmp ^= static_cast<uint8_t>(tmp << 4);
+    return static_cast<uint16_t>((crc >> 8) ^ (static_cast<uint16_t>(tmp) << 8) ^
+        (static_cast<uint16_t>(tmp) << 3) ^ (static_cast<uint16_t>(tmp) >> 4));
+}
+
+void append_u16_le(std::vector<unsigned char>& bytes, uint16_t value) {
+    bytes.push_back(static_cast<unsigned char>(value & 0xff));
+    bytes.push_back(static_cast<unsigned char>(value >> 8));
+}
+
+void write_float_le(unsigned char* destination, float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    destination[0] = static_cast<unsigned char>(bits & 0xff);
+    destination[1] = static_cast<unsigned char>((bits >> 8) & 0xff);
+    destination[2] = static_cast<unsigned char>((bits >> 16) & 0xff);
+    destination[3] = static_cast<unsigned char>((bits >> 24) & 0xff);
+}
+
+std::vector<unsigned char> make_command_long_packet(const RunningProcess& process, uint16_t command,
+                                                     const std::array<float, 7>& parameters) {
+    constexpr uint8_t message_id = 76;
+    constexpr uint8_t crc_extra = 152;
+    std::array<unsigned char, 33> payload{};
+    for (size_t i = 0; i < parameters.size(); ++i)
+        write_float_le(payload.data() + i * sizeof(float), parameters[i]);
+    payload[28] = static_cast<unsigned char>(command & 0xff);
+    payload[29] = static_cast<unsigned char>(command >> 8);
+    payload[30] = static_cast<unsigned char>(process.sysid);
+    payload[31] = 1; // MAV_COMP_ID_AUTOPILOT1
+    payload[32] = 0; // first transmission
+
+    std::vector<unsigned char> packet;
+    packet.reserve(41);
+    packet.push_back(0xFE); // MAVLink 1 start marker
+    packet.push_back(static_cast<unsigned char>(payload.size()));
+    packet.push_back(outbound_sequence++);
+    packet.push_back(255); // ground station system ID
+    packet.push_back(190); // ground station component ID
+    packet.push_back(message_id);
+    packet.insert(packet.end(), payload.begin(), payload.end());
+
+    uint16_t crc = 0xffff;
+    for (size_t i = 1; i < packet.size(); ++i) crc = accumulate_crc(packet[i], crc);
+    crc = accumulate_crc(crc_extra, crc);
+    append_u16_le(packet, crc);
+    return packet;
+}
+
+bool send_command_long(RunningProcess& process, uint16_t command, const std::array<float, 7>& parameters,
+                       std::string& error) {
+    if (process.telemetry_socket == INVALID_SOCKET || !process.has_sitl_endpoint) {
+        error = "Waiting for MAVLink telemetry from " + process.name + ".";
+        return false;
+    }
+
+    const std::vector<unsigned char> packet = make_command_long_packet(process, command, parameters);
+    const int sent = sendto(process.telemetry_socket, reinterpret_cast<const char*>(packet.data()),
+        static_cast<int>(packet.size()), 0, reinterpret_cast<const sockaddr*>(&process.sitl_endpoint),
+        sizeof(process.sitl_endpoint));
+    if (sent == SOCKET_ERROR || sent != static_cast<int>(packet.size())) {
+        error = "Could not send MAVLink command to " + process.name + " (Winsock " +
+            std::to_string(WSAGetLastError()) + ").";
+        return false;
+    }
+
+    process.pending_command = command;
+    process.command_pending = true;
+    process.has_command_result = false;
+    error.clear();
+    return true;
 }
 
 DIS::EntityType make_entity_type(unsigned char domain, unsigned char kind = 1) {
@@ -188,7 +272,12 @@ void handle_mavlink(RunningProcess& process, const unsigned char* data, size_t l
             (static_cast<uint32_t>(data[i + 8]) << 8) |
             (static_cast<uint32_t>(data[i + 9]) << 16);
         const unsigned char* payload = data + i + header_length;
-        if (message_id == 33 && payload_length >= 28) { // GLOBAL_POSITION_INT
+        if (message_id == 0 && payload_length >= 9) { // HEARTBEAT
+            process.mavlink_custom_mode = read_u32(payload);
+            process.mavlink_base_mode = payload[6];
+            process.armed = (process.mavlink_base_mode & 0x80) != 0;
+            process.has_heartbeat = true;
+        } else if (message_id == 33 && payload_length >= 28) { // GLOBAL_POSITION_INT
             process.latitude = read_i32(payload + 4) * 1.0e-7;
             process.longitude = read_i32(payload + 8) * 1.0e-7;
             process.altitude = read_i32(payload + 12) * 0.001;
@@ -201,8 +290,27 @@ void handle_mavlink(RunningProcess& process, const unsigned char* data, size_t l
             process.roll = read_float(payload + 4);
             process.pitch = read_float(payload + 8);
             process.yaw = read_float(payload + 12);
+        } else if (message_id == 77 && payload_length >= 3) { // COMMAND_ACK
+            if (process.command_pending && read_u16(payload) == process.pending_command) {
+                process.last_command_result = payload[2];
+                process.has_command_result = true;
+                process.command_pending = false;
+            }
         }
         i += packet_length;
     }
+}
+
+bool send_flight_mode_command(RunningProcess& process, uint32_t custom_mode, std::string& error) {
+    std::array<float, 7> parameters{};
+    parameters[0] = 1.0f; // MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+    parameters[1] = static_cast<float>(custom_mode);
+    return send_command_long(process, 176, parameters, error); // MAV_CMD_DO_SET_MODE
+}
+
+bool send_arm_command(RunningProcess& process, bool arm, std::string& error) {
+    std::array<float, 7> parameters{};
+    parameters[0] = arm ? 1.0f : 0.0f;
+    return send_command_long(process, 400, parameters, error); // MAV_CMD_COMPONENT_ARM_DISARM
 }
 } // namespace ArduHarness

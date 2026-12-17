@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <Windows.h>
 
+#include <cstdint>
 #include <string>
 
 enum class VehicleType { Plane, Copter, Helicopter, Boat, Car };
@@ -58,6 +59,14 @@ struct RunningProcess {
     unsigned short telemetry_port = 0;
     sockaddr_in sitl_endpoint{};
     bool has_sitl_endpoint = false;
+    uint32_t mavlink_custom_mode = 0;
+    unsigned char mavlink_base_mode = 0;
+    bool has_heartbeat = false;
+    bool armed = false;
+    uint16_t pending_command = 0;
+    bool command_pending = false;
+    uint8_t last_command_result = 0;
+    bool has_command_result = false;
     double latitude = 0, longitude = 0, altitude = 0;
     double north = 0, east = 0, down = 0;
     double roll = 0, pitch = 0, yaw = 0;

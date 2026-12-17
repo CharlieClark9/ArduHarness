@@ -1,6 +1,6 @@
 # ArduHarness
 
-A Windows C++ Dear ImGui launcher for ArduPilot SITL fleets. Its top navigation switches between Platform, Settings, Logs, MAVLink, and Controller pages, with one page visible at a time. Platform contains the fleet cards and platform editor; Settings contains wind and DIS output configuration; Logs shows tagged stdout and stderr; MAVLink shows live telemetry and forwarding status. The Controller page is reserved for future functionality.
+A Windows C++ Dear ImGui launcher for ArduPilot SITL fleets. Its top navigation switches between Platform, Settings, Logs, and Controller pages, with one page visible at a time. Platform shows a fleet list on the left and the selected platform's editor on the right, including per-platform flight mode and arm/disarm controls; Settings contains wind and DIS output configuration; Logs shows tagged stdout and stderr. The Controller page is reserved for future functionality.
 
 ## SITL executables
 

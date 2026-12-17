@@ -45,7 +45,7 @@ HANDLE process_job = nullptr;
 bool scroll_log_to_bottom = true;
 int selected_vehicle = -1;
 
-enum class AppPage { Platforms, Settings, Logs, Mavlink, Controller };
+enum class AppPage { Platforms, Settings, Logs, Controller };
 AppPage selected_page = AppPage::Platforms;
 
 std::wstring widen(const std::string& value) {
@@ -510,12 +510,11 @@ bool is_running_instance(int instance) {
     });
 }
 
-void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
+void draw_platform_flight_controls(const Vehicle& vehicle);
+
+void edit_vehicle(Vehicle& v, size_t index, bool& remove) {
     ImGui::PushID(static_cast<int>(index));
     ImGui::BeginChild("PlatformEditorFields", ImVec2(0, -46), ImGuiChildFlags_None);
-    if (ImGui::Button("<  All platforms")) go_back = true;
-    ImGui::Spacing();
-
     const bool running = is_running_instance(v.instance);
     const float button_spacing = ImGui::GetStyle().ItemSpacing.x;
     const float button_width = (ImGui::GetContentRegionAvail().x - button_spacing * 2.0f) / 3.0f;
@@ -566,6 +565,9 @@ void edit_vehicle(Vehicle& v, size_t index, bool& remove, bool& go_back) {
     ImGui::SetNextItemWidth(150);
     ImGui::InputInt("##MAV_SYSID", &v.sysid);
     v.sysid = std::clamp(v.sysid, 1, 255);
+    ImGui::Spacing();
+    ImGui::Text("FLIGHT CONTROLS");
+    draw_platform_flight_controls(v);
     ImGui::Spacing();
     ImGui::Text("MAVLINK NETWORK OUTPUT");
     ImGui::Checkbox("Forward MAVLink to UDP", &v.mavlink_forward);
@@ -625,7 +627,7 @@ void add_vehicle() {
     vehicle.instance = next_instance();
     vehicle.sysid = next_sysid();
     vehicles.push_back(std::move(vehicle));
-    selected_vehicle = -1;
+    selected_vehicle = static_cast<int>(vehicles.size()) - 1;
 }
 
 void load_fleet() {
@@ -638,7 +640,7 @@ void load_fleet() {
     if (ConfigStore::load(*file, main_config, vehicles, error)) {
         status = "Loaded fleet from " + narrow(file->wstring());
         append_log(status);
-        selected_vehicle = -1;
+        selected_vehicle = vehicles.empty() ? -1 : 0;
     } else {
         status = "Could not load fleet: " + error;
         append_log("ERROR: " + status);
@@ -680,59 +682,70 @@ void draw_platform_toolbar() {
     ImGui::EndChild();
 }
 
-void draw_vehicle_card(size_t index, float card_width) {
-    ImGui::PushID(static_cast<int>(index));
-    ImGui::BeginChild("EntityCard", ImVec2(card_width, 116), ImGuiChildFlags_Borders);
-    const Vehicle& vehicle = vehicles[index];
-    const char* card_name = vehicle.name.empty() ? "Unnamed platform" : vehicle.name.c_str();
-    if (ImGui::Button(card_name, ImVec2(-1, 32))) selected_vehicle = static_cast<int>(index);
-    ImGui::TextDisabled("%s  /  %s", vehicle_type_name(vehicle.type), vehicle.model.c_str());
-    ImGui::Text("MAV_SYSID %d", vehicle.sysid);
-    if (is_running_instance(vehicle.instance)) {
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
-    } else {
-        ImGui::SameLine();
-        ImGui::TextDisabled("STOPPED");
-    }
-    const std::string param_label = vehicle.param_file.empty()
-        ? "Built-in parameter defaults" : fs::u8path(vehicle.param_file).filename().string();
-    ImGui::TextDisabled("%s", param_label.c_str());
-    ImGui::EndChild();
-    ImGui::PopID();
-}
-
-void draw_vehicle_cards() {
-    ImGui::Text("Platforms");
+void draw_platform_list() {
+    ImGui::Text("PLATFORMS");
     ImGui::Separator();
-    ImGui::BeginChild("EntityCards", ImVec2(0, 0), ImGuiChildFlags_None);
-    const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const float card_width = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+    ImGui::BeginChild("PlatformListItems", ImVec2(0, 0), ImGuiChildFlags_None);
     for (size_t i = 0; i < vehicles.size(); ++i) {
-        draw_vehicle_card(i, card_width);
-        if ((i % 2) == 0 && i + 1 < vehicles.size()) ImGui::SameLine();
+        ImGui::PushID(static_cast<int>(i));
+        const Vehicle& vehicle = vehicles[i];
+        const char* name = vehicle.name.empty() ? "Unnamed platform" : vehicle.name.c_str();
+        if (ImGui::Selectable(name, selected_vehicle == static_cast<int>(i),
+            ImGuiSelectableFlags_None, ImVec2(0, 32))) {
+            selected_vehicle = static_cast<int>(i);
+        }
+        ImGui::TextDisabled("%s  /  SYSID %d", vehicle_type_name(vehicle.type), vehicle.sysid);
+        if (is_running_instance(vehicle.instance)) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
+        } else {
+            ImGui::SameLine();
+            ImGui::TextDisabled("STOPPED");
+        }
+        ImGui::Separator();
+        ImGui::PopID();
     }
     ImGui::EndChild();
 }
 
 void draw_fleet_workspace(float content_height) {
-    ImGui::BeginChild("FleetWorkspace", ImVec2(0, content_height), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("FleetWorkspace", ImVec2(0, content_height), ImGuiChildFlags_None);
     if (selected_vehicle >= static_cast<int>(vehicles.size())) selected_vehicle = -1;
+    if (selected_vehicle < 0 && !vehicles.empty()) selected_vehicle = 0;
+
+    const float available_width = ImGui::GetContentRegionAvail().x;
+    const float list_width = std::clamp(available_width * 0.24f, 220.0f, 320.0f);
+    ImGui::BeginChild("PlatformList", ImVec2(list_width, 0), ImGuiChildFlags_Borders);
+    draw_platform_list();
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    ImGui::BeginChild("PlatformDetails", ImVec2(0, 0), ImGuiChildFlags_Borders);
     if (selected_vehicle >= 0) {
         bool remove = false;
-        bool go_back = false;
+        const size_t index = static_cast<size_t>(selected_vehicle);
+        const Vehicle& vehicle = vehicles[index];
+        ImGui::Text("%s", vehicle.name.empty() ? "Unnamed platform" : vehicle.name.c_str());
+        ImGui::SameLine();
+        if (is_running_instance(vehicle.instance))
+            ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
+        else
+            ImGui::TextDisabled("STOPPED");
+        ImGui::Separator();
         ImGui::BeginChild("EntityEditor", ImVec2(0, 0), ImGuiChildFlags_None);
-        edit_vehicle(vehicles[static_cast<size_t>(selected_vehicle)], static_cast<size_t>(selected_vehicle), remove, go_back);
+        edit_vehicle(vehicles[index], index, remove);
         ImGui::EndChild();
-        if (go_back) selected_vehicle = -1;
         if (remove) {
-            stop_instance(vehicles[static_cast<size_t>(selected_vehicle)].instance);
+            stop_instance(vehicles[index].instance);
             vehicles.erase(vehicles.begin() + selected_vehicle);
-            selected_vehicle = -1;
+            if (vehicles.empty()) selected_vehicle = -1;
+            else selected_vehicle = std::min(selected_vehicle, static_cast<int>(vehicles.size()) - 1);
         }
     } else {
-        draw_vehicle_cards();
+        ImGui::Text("No platforms yet");
+        ImGui::TextDisabled("Use + Platform to add the first platform.");
     }
+    ImGui::EndChild();
     ImGui::EndChild();
 }
 
@@ -789,54 +802,114 @@ void draw_logs_page() {
     ImGui::EndChild();
 }
 
-const RunningProcess* find_running_process(int instance) {
+RunningProcess* find_running_process(int instance) {
     const auto process = std::find_if(processes.begin(), processes.end(), [instance](const auto& candidate) {
         return candidate->running && candidate->instance == instance;
     });
     return process == processes.end() ? nullptr : process->get();
 }
 
-void draw_mavlink_page() {
-    ImGui::Text("MAVLink telemetry");
-    ImGui::TextDisabled("Forwarding destinations are configured in each platform's editor.");
-    ImGui::Spacing();
-    if (vehicles.empty()) {
-        ImGui::TextDisabled("Add a platform to see its MAVLink status.");
+struct FlightModeOption {
+    const char* name;
+    uint32_t custom_mode;
+};
+
+std::vector<FlightModeOption> flight_modes_for(VehicleType type) {
+    switch (type) {
+    case VehicleType::Plane:
+        return {{"Manual", 0}, {"Circle", 1}, {"Stabilize", 2}, {"FBWA", 5}, {"FBWB", 6},
+            {"Cruise", 7}, {"Auto", 10}, {"RTL", 11}, {"Loiter", 12}, {"Takeoff", 13}, {"Guided", 15}};
+    case VehicleType::Boat:
+    case VehicleType::Car:
+        return {{"Manual", 0}, {"Acro", 1}, {"Steering", 3}, {"Hold", 4}, {"Loiter", 5},
+            {"Auto", 10}, {"RTL", 11}, {"Smart RTL", 12}, {"Guided", 15}};
+    case VehicleType::Copter:
+    case VehicleType::Helicopter:
+        return {{"Stabilize", 0}, {"Acro", 1}, {"Alt Hold", 2}, {"Auto", 3}, {"Guided", 4},
+            {"Loiter", 5}, {"RTL", 6}, {"Circle", 7}, {"Land", 9}, {"PosHold", 16},
+            {"Brake", 17}, {"Smart RTL", 21}};
+    }
+    return {};
+}
+
+std::string flight_mode_name(VehicleType type, uint32_t custom_mode) {
+    for (const FlightModeOption& mode : flight_modes_for(type))
+        if (mode.custom_mode == custom_mode) return mode.name;
+    return "Mode " + std::to_string(custom_mode);
+}
+
+const char* command_result_name(uint8_t result) {
+    switch (result) {
+    case 0: return "Accepted";
+    case 1: return "Temporarily rejected";
+    case 2: return "Denied";
+    case 3: return "Unsupported";
+    case 4: return "Failed";
+    case 5: return "In progress";
+    case 6: return "Cancelled";
+    case 7: return "Long command required";
+    case 8: return "Integer command required";
+    case 9: return "Unsupported command";
+    default: return "Unknown result";
+    }
+}
+
+void request_flight_mode(RunningProcess& process, const FlightModeOption& mode) {
+    std::string error;
+    if (ArduHarness::send_flight_mode_command(process, mode.custom_mode, error)) {
+        append_log(std::string("Sent ") + mode.name + " mode command to " + process.name + ".");
+    } else {
+        status = error;
+        append_log("ERROR: " + error);
+    }
+}
+
+void request_arm_state(RunningProcess& process, bool arm) {
+    std::string error;
+    if (ArduHarness::send_arm_command(process, arm, error)) {
+        append_log(std::string("Sent ") + (arm ? "arm" : "disarm") + " command to " + process.name + ".");
+    } else {
+        status = error;
+        append_log("ERROR: " + error);
+    }
+}
+
+void draw_platform_flight_controls(const Vehicle& vehicle) {
+    ImGui::PushID(vehicle.instance);
+    RunningProcess* process = find_running_process(vehicle.instance);
+    if (!process) {
+        ImGui::TextDisabled("Start platform to enable flight controls.");
+        ImGui::PopID();
         return;
     }
 
-    if (!ImGui::BeginTable("MavlinkStatus", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-        ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp)) return;
-    ImGui::TableSetupColumn("Platform");
-    ImGui::TableSetupColumn("Status");
-    ImGui::TableSetupColumn("MAVLink sysID");
-    ImGui::TableSetupColumn("Local UDP");
-    ImGui::TableSetupColumn("Forwarding destination");
-    ImGui::TableSetupColumn("Position");
-    ImGui::TableHeadersRow();
-
-    for (const auto& vehicle : vehicles) {
-        const RunningProcess* process = find_running_process(vehicle.instance);
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(0);
-        ImGui::TextUnformatted(vehicle.name.empty() ? "Unnamed platform" : vehicle.name.c_str());
-        ImGui::TableSetColumnIndex(1);
-        if (process) ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.55f, 1.0f), "RUNNING");
-        else ImGui::TextDisabled("STOPPED");
-        ImGui::TableSetColumnIndex(2);
-        ImGui::Text("%d", vehicle.sysid);
-        ImGui::TableSetColumnIndex(3);
-        if (process) ImGui::Text("127.0.0.1:%u", static_cast<unsigned>(process->telemetry_port));
-        else ImGui::TextDisabled("—");
-        ImGui::TableSetColumnIndex(4);
-        if (vehicle.mavlink_forward) ImGui::Text("%s:%d", vehicle.mavlink_ip.c_str(), vehicle.mavlink_port);
-        else ImGui::TextDisabled("Forwarding disabled");
-        ImGui::TableSetColumnIndex(5);
-        if (process && process->has_position)
-            ImGui::Text("%.5f, %.5f", process->latitude, process->longitude);
-        else ImGui::TextDisabled("No position yet");
+    const bool can_send = process->has_sitl_endpoint;
+    const auto modes = flight_modes_for(vehicle.type);
+    const std::string current_mode = process->has_heartbeat
+        ? flight_mode_name(vehicle.type, process->mavlink_custom_mode) : "Choose flight mode";
+    if (process->has_heartbeat) {
+        ImGui::TextDisabled("%s%s", current_mode.c_str(), process->armed ? "  /  ARMED" : "  /  DISARMED");
+    } else {
+        ImGui::TextDisabled("Waiting for heartbeat");
     }
-    ImGui::EndTable();
+
+    ImGui::SetNextItemWidth(190.0f);
+    ImGui::BeginDisabled(!can_send);
+    if (ImGui::BeginCombo("##FlightMode", current_mode.c_str())) {
+        for (const FlightModeOption& mode : modes) {
+            const bool selected = process->has_heartbeat && process->mavlink_custom_mode == mode.custom_mode;
+            if (ImGui::Selectable(mode.name, selected)) request_flight_mode(*process, mode);
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(process->has_heartbeat && process->armed ? "Disarm" : "Arm"))
+        request_arm_state(*process, !(process->has_heartbeat && process->armed));
+    ImGui::EndDisabled();
+
+    if (process->command_pending) ImGui::TextDisabled("Waiting for command acknowledgement");
+    else if (process->has_command_result) ImGui::TextDisabled("Last command: %s", command_result_name(process->last_command_result));
+    ImGui::PopID();
 }
 
 void draw_controller_page() {
@@ -867,13 +940,6 @@ void draw_navigation_icon(AppPage page, ImDrawList* draw_list, ImVec2 top_left, 
             draw_list->AddCircleFilled(ImVec2(center.x - 7.0f, y), 1.0f, color);
             draw_list->AddLine(ImVec2(center.x - 3.0f, y), ImVec2(center.x + 8.0f, y), color, 1.5f);
         }
-        break;
-    case AppPage::Mavlink:
-        draw_list->AddCircleFilled(ImVec2(center.x - 6, center.y), 2.2f, color);
-        draw_list->AddCircleFilled(ImVec2(center.x + 6, center.y - 5), 2.2f, color);
-        draw_list->AddCircleFilled(ImVec2(center.x + 6, center.y + 5), 2.2f, color);
-        draw_list->AddLine(ImVec2(center.x - 4, center.y - 1), ImVec2(center.x + 4, center.y - 4), color, 1.5f);
-        draw_list->AddLine(ImVec2(center.x - 4, center.y + 1), ImVec2(center.x + 4, center.y + 4), color, 1.5f);
         break;
     case AppPage::Controller:
         draw_list->AddRect(ImVec2(center.x - 9, center.y - 5), ImVec2(center.x + 9, center.y + 6), color, 4.0f, 0, 1.5f);
@@ -912,14 +978,12 @@ void draw_navigation_bar() {
     ImGui::TextColored(ImVec4(0.55f, 0.78f, 0.94f, 1.0f), "ARDUHARNESS");
     ImGui::SameLine(0.0f, 28.0f);
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float tab_width = std::max(110.0f, (ImGui::GetContentRegionAvail().x - spacing * 4.0f) / 5.0f);
+    const float tab_width = std::max(110.0f, (ImGui::GetContentRegionAvail().x - spacing * 3.0f) / 4.0f);
     draw_navigation_tab(AppPage::Platforms, "Platform", tab_width);
     ImGui::SameLine();
     draw_navigation_tab(AppPage::Settings, "Settings", tab_width);
     ImGui::SameLine();
     draw_navigation_tab(AppPage::Logs, "Logs", tab_width);
-    ImGui::SameLine();
-    draw_navigation_tab(AppPage::Mavlink, "MAVLink", tab_width);
     ImGui::SameLine();
     draw_navigation_tab(AppPage::Controller, "Controller", tab_width);
     ImGui::EndChild();
@@ -937,9 +1001,6 @@ void draw_active_page() {
         break;
     case AppPage::Logs:
         draw_logs_page();
-        break;
-    case AppPage::Mavlink:
-        draw_mavlink_page();
         break;
     case AppPage::Controller:
         draw_controller_page();
